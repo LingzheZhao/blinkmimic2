@@ -196,8 +196,8 @@ every world of the batch when the pooled contact array overflows.
 - `train.py --motion_dir`: refused with a non-empty `--bones_list`; the library `tools/evaluate.py` builds from such
   a run's `args.json` is the folder's clips; a folder without motion files is refused;
 - `train.py --obs_ref_pos_lin_vel`: off, the observation and its noise equal the release's bit for bit; on, the two
-  terms against their formulas and their noise widths, a run without the key read as off, and the rollout loop's
-  histories of the wider observation.
+  terms against their formulas and their noise widths, a run without the key read as off, every MDP built in
+  `train.py` and the tools with the run's key, and the rollout loop's histories of the wider observation.
 
 They leave out what needs the simulator and a GPU: `rollouts.Simulator` (the placement through `TrackingSim.reset`,
 pushes written to the simulator, the command row held through `TrackingSim.step`, and the reading of MuJoCo Warp's

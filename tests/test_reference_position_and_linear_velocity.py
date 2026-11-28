@@ -197,6 +197,35 @@ class TestOn(unittest.TestCase):
         self.assertFalse(ObsPipeline(ROBOT, ON, LAYOUT, "cpu", PHYSICS_DT).stateful)
 
 
+class TestBuilders(unittest.TestCase):
+    # each file of src/blinkmimic2 and tools that builds an MDP, with the run arguments it passes to mdp_kwargs
+    BUILDERS = {"src/blinkmimic2/train.py": "vars(args)", "tools/evaluate.py": "_run_args",
+                "tools/record_clips.py": "_run_args", "tools/rollouts.py": "a_"}  # fmt: skip
+
+    def test_every_mdp_builder_reads_the_run_s_key(self):
+        root = os.path.dirname(HERE)
+        found = {}
+        for folder in ("src/blinkmimic2", "tools"):
+            for dirpath, _, names in os.walk(os.path.join(root, folder)):
+                for name in sorted(n for n in names if n.endswith(".py")):
+                    path = os.path.join(dirpath, name)
+                    with open(path) as fh:
+                        tree = ast.parse(fh.read())
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.ImportFrom):
+                            self.assertFalse([a for a in node.names if a.name == "MDP" and a.asname], path)
+                    calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call)
+                             and (getattr(c.func, "id", None) == "MDP" or getattr(c.func, "attr", None) == "MDP")]  # fmt: skip
+                    if calls:
+                        found[os.path.relpath(path, root)] = calls
+        self.assertEqual(sorted(found), sorted(self.BUILDERS))
+        for rel, calls in found.items():
+            self.assertEqual(len(calls), 1, rel)
+            unpacked = [k.value for k in calls[0].keywords if k.arg is None]
+            self.assertEqual(len(unpacked), 1, rel)
+            self.assertEqual(ast.unparse(unpacked[0]), f"mdp_kwargs({self.BUILDERS[rel]})", rel)
+
+
 class Recording:
     """A policy of the wider observation that records the width of every history it is given."""
 
