@@ -27,7 +27,7 @@ import blinkmimic2.networks as networks
 from blinkmimic2.dr import XiLayout
 from blinkmimic2.env import TrackingSim, make_sim
 from blinkmimic2.kinematics import Kinematics
-from blinkmimic2.mdp import MAX_STEP_REWARD, MDP
+from blinkmimic2.mdp import MAX_STEP_REWARD, MDP, mdp_kwargs
 from blinkmimic2.motion import MotionLib
 from blinkmimic2.networks import Policy, policy_kwargs
 from blinkmimic2.robot import get_robot
@@ -48,7 +48,8 @@ with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
 motion = MotionLib.load(robot, kin, dev, None, list_path, args.bones_lib or _run_args.get("bones_lib"), _run_args.get("motion_store", "full"))
 os.unlink(list_path)
 assert motion.names == clips
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+          **mdp_kwargs(_run_args))
 C = len(clips)
 R = -(-args.min_worlds // C)
 N = C * R

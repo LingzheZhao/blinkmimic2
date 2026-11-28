@@ -25,7 +25,7 @@ import blinkmimic2.rotations as rotations
 from blinkmimic2.dr import XiLayout
 from blinkmimic2.env import DECIMATION, PHYSICS_DT, TrackingSim, make_sim
 from blinkmimic2.kinematics import Kinematics
-from blinkmimic2.mdp import MDP, flatten_state
+from blinkmimic2.mdp import MDP, flatten_state, mdp_kwargs
 from blinkmimic2.motion import CONTROL_DT, MotionLib
 from blinkmimic2.networks import Policy, policy_kwargs
 from blinkmimic2.robot import get_robot
@@ -224,8 +224,9 @@ def main():
     trials = {k: v.to(dev) for k, v in read_scene(scene, motion.num_frames, robot.num_joints, args.controls).items()}
     os.makedirs(args.out)
 
-    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
     a_ = ck["args"]
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+              **mdp_kwargs(a_))
     widths = lambda key: tuple(int(x) for x in a_[key].split(","))  # noqa: E731
     pi = Policy(mdp.obs_dim, motion.goal_dim(a_["goal_frames"]), robot.num_joints, hist=a_["hist"],
                 enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
@@ -248,6 +249,7 @@ def main():
                      "action_noise": 0.0, "goal_frames": a_["goal_frames"], "hist": a_["hist"], "amp": a_["amp"],
                      "allow_tf32": True, "elementwise_rotations": True, "control_dt": CONTROL_DT,
                      "term_height": mdp.cfg.term_height, "term_tilt": mdp.cfg.term_tilt,
+                     "obs_ref_pos_lin_vel": mdp.ref_pos_lin_vel,
                      "reset_half_widths": {"position": robot.dr.reset_pos, "rotation": robot.dr.reset_rot,
                                            "velocity": robot.dr.reset_lin_vel + robot.dr.reset_ang_vel,
                                            "joints": robot.dr.reset_joint_pos},

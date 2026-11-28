@@ -20,15 +20,20 @@ def state_dim(J: int) -> int:
     return 3 + 4 + 3 + 3 + J + J
 
 
-def obs_dim(J: int) -> int:
-    return J + J + 3 + 3 + J + 6
+def obs_dim(J: int, ref_pos_lin_vel: bool = False) -> int:
+    return J + J + 3 + 3 + J + 6 + (3 + 3 if ref_pos_lin_vel else 0)
 
 
-def obs_scale(J: int) -> torch.Tensor:
+def obs_scale(J: int, ref_pos_lin_vel: bool = False) -> torch.Tensor:
     # normalization of the obs before the policy (qd and angular velocity are large)
-    return torch.cat(
-        (torch.ones(J), torch.full((J,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(J), torch.ones(6))
-    )
+    parts = (torch.ones(J), torch.full((J,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(J), torch.ones(6))
+    return torch.cat(parts + ((torch.ones(3), torch.ones(3)) if ref_pos_lin_vel else ()))
+
+
+def mdp_kwargs(a_: dict) -> dict:
+    """MDP keyword arguments of a run with the training arguments ``a_`` (args.json or a checkpoint's "args"); a run
+    without the key obs_ref_pos_lin_vel observes without the two terms."""
+    return {"ref_pos_lin_vel": bool(a_.get("obs_ref_pos_lin_vel", False))}
 
 
 CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as in contact
@@ -85,30 +90,37 @@ def inv_dim(J: int) -> int:
 
 class MDP:
     def __init__(self, kin: Kinematics, motion: MotionLib, default_q: torch.Tensor, xi_dim: int,
-                 sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg()):  # fmt: skip
+                 sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg(), *, ref_pos_lin_vel: bool = False):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
+        self.ref_pos_lin_vel = ref_pos_lin_vel
         self.default_q = default_q
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
         dev = default_q.device
         J = default_q.shape[0]
         self.num_j = J
-        self.obs_dim, self.xi_dim = obs_dim(J), xi_dim
+        self.obs_dim, self.xi_dim = obs_dim(J, ref_pos_lin_vel), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
-        self.obs_noise = obs_noise(sensing, J).to(dev)
-        self.obs_scale = obs_scale(J).to(dev)
+        self.obs_noise = obs_noise(sensing, J, ref_pos_lin_vel).to(dev)
+        self.obs_scale = obs_scale(J, ref_pos_lin_vel).to(dev)
         # contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
-        """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
+        """Noise-free proprioceptive observation (+ reference-relative root orientation). With ``ref_pos_lin_vel``
+        also, after it, the reference root's position relative to the root, R^T (root_p[f] - p), and the root's linear
+        velocity R^T v, both in the root's frame, as the BeyondMimic tracking code's observation with state estimation
+        adds its anchor's position and its base linear velocity."""
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
         rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
-        return torch.cat((q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel), -1)
+        if not self.ref_pos_lin_vel:
+            return torch.cat((q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel), -1)
+        e_p = mv3(Rt, self.motion.root_p[f] - p)
+        return torch.cat((q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel, e_p, mv3(Rt, v)), -1)
 
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
