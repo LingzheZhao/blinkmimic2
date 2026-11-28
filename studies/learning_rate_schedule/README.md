@@ -22,25 +22,34 @@ minus the decaying schedule's; the options of both schedules are in Declaration,
   iterations, with the same caveat: at every seed its R, the number of the 100 placed starts that get up (trials that
   start with the robot placed at a low row of a get-up clip), is at least the constant schedule's R minus 5 (the
   decaying schedule's R minus the constant schedule's is -1 at the least).
-- **Training length.** The rule "cannot be read as declared" for either schedule: one tracking cost at 14,000
-  iterations is missing for each schedule. Without a rule, the mean tracking cost at 14,000 iterations divided by
-  that at 7,000 iterations is 0.993 (constant, seeds 0, 1, 2, 4) and 0.871 (decaying, seeds 0, 1, 3, 4).
+- **Training length.** The rule reads "is not" for both schedules: r, the mean tracking cost at 14,000 iterations
+  divided by that at 7,000 iterations over seeds 0 to 4, is 0.970 with the constant schedule (cost lower at 14,000
+  iterations at 4 of 5 seeds) and 0.921 with the decaying schedule (3 of 5 seeds), and the rule reads "is not" when r is
+  above 0.8. No rule compares the two values of r. Two statements qualify the outcome. First, tracking-only at 14,000
+  iterations with the decaying schedule at seed 2 and with the constant schedule at seed 3 were trained after the other
+  26 trainings had been read, and after the first version of this page (the earlier commit of this file, written when 26
+  of the 28 trainings had run) had stated the tracking error each would need for each outcome of this rule (Declaration,
+  Changes to the declaration). Second, the caveat on the cards takes this form here: at seeds 2 to 4 with the constant
+  schedule and at seeds 0 and 1 with the decaying schedule, the two lengths ran on different kinds of card (Results,
+  Outcome: training length).
 - **Second readings (exploratory).** On the sensitivity reading (each value replaced by the mean over trainings with
   identical arguments) the three rules at 7,000 iterations also read "does not lower it" (mean d +0.00014 m for the
-  tracking error of tracking-only, -0.00172 m for that of single-network recovery, -0.00187 m for its tracking cost).
-  On the supplementary reading (the mean of the errors at the last three checkpoints) they also read "does not lower
-  it" (+0.00046, -0.00190 and -0.00236 m in the same order). Both readings carry the same caveat.
+  tracking error of tracking-only, -0.00172 m for that of single-network recovery, -0.00187 m for its tracking cost). On
+  the supplementary reading (the mean of the errors at the last three checkpoints) they also read "does not lower it"
+  (+0.00046, -0.00190 and -0.00236 m in the same order). The training-length rule also reads "is not" for both schedules
+  on both readings: r is 0.999 (constant) and 0.921 (decaying) on the sensitivity reading, and 0.995 and 0.911 on the
+  supplementary reading. Both readings carry the same caveat.
 - **Repeated trainings at seed 1 (without a rule).** Three trainings of single-network recovery at 7,000 iterations
   end 0.00088 m apart (decaying schedule) and 0.00311 m apart (constant schedule); one seed cannot decide whether a
   schedule changes that.
 - **Per condition (without a rule).** Mean tracking error in m, constant / decaying schedule: tracking-only 0.02734 /
-  0.02719 at 7,000 and 0.02539 / 0.02527 at 14,000 iterations; single-network recovery 0.03414 / 0.03532 and 0.03185 /
-  0.03310. Table 10 gives the number of trainings of each cell; the cells hold different numbers of trainings and, for
-  tracking-only at 14,000 iterations, different seeds, so these pairs are not a comparison of the schedules.
-- **Cards.** 4 of the 26 trainings ran on RTX 4090 cards with 48 GB and 22 on RTX 4090 cards with 24 GB in another host
+  0.02719 at 7,000 and 0.02533 / 0.02537 at 14,000 iterations; single-network recovery 0.03414 / 0.03532 and 0.03185 /
+  0.03310. Table 10 gives the number of trainings of each cell; for single-network recovery at 7,000 iterations the two
+  cells hold 9 and 7 trainings, so that pair is not a comparison of the schedules seed by seed.
+- **Cards.** 4 of the 28 trainings ran on RTX 4090 cards with 48 GB and 24 on RTX 4090 cards with 24 GB in another host
   machine. The logged values of one condition and seed trained on both kinds are not equal; at iteration 100 their
-  median and largest relative difference over the 31 logged columns lie within the range of three pairs of trainings
-  on one kind of card. The two kinds are not shown to be equivalent.
+  median and largest relative difference over the 31 logged columns lie within the range of three pairs of trainings on
+  one kind of card. The two kinds are not shown to be equivalent.
 
 This study trains BlinkMimic 2 with `python -m blinkmimic2.train`, rolls out the checkpoints with `tools/rollouts.py` on
 the scene of the pair study, reads the rollouts with `studies/recovery_pair/readings.py` and
@@ -79,27 +88,28 @@ moving average, EMA) has no optimizer.
   iterations: the rate equals its start at iteration 0, is 0.65 of it at the middle (from the formula) and 0.3 of it
   at the last iteration. The release recipe (default `--phase`, 6,500 iterations) reaches 0.3 by iteration 6,200.
 
-The study declared 28 trainings, with `--ckpt_every 500`; 26 ran.
+The study declared 28 trainings, with `--ckpt_every 500`; all 28 ran, the last two after the other 26 had been read
+(Changes to the declaration).
 
 | Condition and schedule | What it changes, against which preset | Length | Seeds | Trained in this study, or read from |
 | --- | --- | --- | --- | --- |
 | tracking-only, decaying | `PRESET[recovery_control]` plus `--lr_decay_iters 7000 --lr_end 0.3` | 7,000 | 0 to 4 | this study (5) |
 | single-network recovery, decaying | `PRESET[recovery]` plus `--lr_decay_iters 7000 --lr_end 0.3` | 7,000 | 0 to 4, and a second and a third training at seed 1 | this study (7) |
-| tracking-only, decaying | `PRESET[recovery_control]` plus `--iterations 14000 --lr_decay_iters 14000 --lr_end 0.3` | 14,000 | 0 to 4 | this study (declared 5; 4 ran) |
+| tracking-only, decaying | `PRESET[recovery_control]` plus `--iterations 14000 --lr_decay_iters 14000 --lr_end 0.3` | 14,000 | 0 to 4 | this study (5) |
 | single-network recovery, decaying | `PRESET[recovery]` plus `--iterations 14000 --lr_decay_iters 14000 --lr_end 0.3` | 14,000 | 0 to 4 | this study (5) |
 | tracking-only, constant | `PRESET[recovery_control]` | 7,000 | 0 to 4 | the MoE-actor study's tracking-only (5) |
 | single-network recovery, constant | `PRESET[recovery]` | 7,000 | 0 to 4 | the MoE-actor study's single-network recovery (5) |
-| tracking-only, constant | `PRESET[recovery_control]` plus `--iterations 14000` | 14,000 | 0, 1; 2 to 4 | seeds 0, 1: the MoE-actor study's twice the training length (2); seeds 2 to 4: this study (declared 3; 2 ran) |
+| tracking-only, constant | `PRESET[recovery_control]` plus `--iterations 14000` | 14,000 | 0, 1; 2 to 4 | seeds 0, 1: the MoE-actor study's twice the training length (2); seeds 2 to 4: this study (3) |
 | single-network recovery, constant | `PRESET[recovery]` plus `--iterations 14000` | 14,000 | 0, 1; 2 to 4 | seeds 0, 1: the MoE-actor study's twice the training length (2); seeds 2 to 4: this study (3) |
 
 The declared 28 trainings are the 22 of the first four table rows (10 at 7,000 iterations, 10 at 14,000 iterations and
-the 2 further ones at seed 1) and the 6 new trainings of the last two rows.
-Tracking-only at 14,000 iterations with the decaying schedule at seed 2, and with the constant schedule at seed 3,
-were not run. The sensitivity reading (Readings) also reads the pair study's and the world-model study's trainings of
-single-network recovery at seeds 0 and 1 (the world-model study, in a separate pull request of this repository), which
-have the arguments of single-network recovery with the constant schedule, except that the pair study's trainings
-stored a checkpoint every 100 iterations instead of 500. The options of a condition come after the preset and
-`--ckpt_every 500`, and the last value of a repeated option holds.
+the 2 further ones at seed 1) and the 6 new trainings of the last two rows. Tracking-only at 14,000 iterations with the
+decaying schedule at seed 2, and with the constant schedule at seed 3, are the two trainings that ran last. The
+sensitivity reading (Readings) also reads the pair study's and the world-model study's trainings of single-network
+recovery at seeds 0 and 1 (the world-model study, in a separate pull request of this repository), which have the
+arguments of single-network recovery with the constant schedule, except that the pair study's trainings stored a
+checkpoint every 100 iterations instead of 500. The options of a condition come after the preset and `--ckpt_every 500`,
+and the last value of a repeated option holds.
 
 ### Readings
 
@@ -168,6 +178,16 @@ trainings with the constant schedule were fixed in it as the table above gives t
 - **Getting up read at each length (made when the readings were tabulated, after the results).** The rule names no
   training length; it is read at 7,000 and at 14,000 iterations separately. The supplementary reading is defined for
   the tracking error only, so the rule is not read a second time on it.
+- **Two trainings trained after the other 26 had been read (after the results).** When the trainings were moved to the
+  24 GB cards, the submissions to the cluster of tracking-only at 14,000 iterations with the decaying schedule at seed 2
+  and with the constant schedule at seed 3 were refused by an automatic permission check. These two were submitted again
+  only after the person who holds the cluster account had approved it, about nine hours later. By then the other 26
+  trainings had been read, and the first version of this page had given the training-length rule as "cannot be read as
+  declared" together with the tracking error that each of the two trainings would need for each outcome (Results, the
+  "Without a rule" paragraph that begins "Arithmetic on the declared training-length rule"). Each of the two was then
+  trained once, as it had been prepared before the refusal: with the declared arguments, the code revision of the other
+  trainings, and a 24 GB card, the kind on which single-network recovery ran at the same seed, length and schedule. The
+  rule and its thresholds were not changed.
 
 ## Commands, in order
 
@@ -191,7 +211,7 @@ simulator, is a repository separate from this one.
    `${PRESET[recovery]}`. At 14,000 iterations the decaying schedule adds `--iterations 14000` and takes
    `--lr_decay_iters 14000`. The constant schedule at 14,000 iterations is the preset with `--iterations 14000` and no
    schedule option. The seed `S` is 0 to 4; seed 1 of single-network recovery with the decaying schedule at 7,000
-   iterations was trained three times with these arguments. The 26 trainings ran on cards of the two kinds as Table 1
+   iterations was trained three times with these arguments. The 28 trainings ran on cards of the two kinds as Table 1
    gives.
 2. **Rollouts**, as step 2 of the MoE-actor study page, unchanged, on one 24 GB RTX 3090 per batch: three sets at the
    last checkpoint (7,000 or 14,000) and one set at each of the two checkpoints 500 and 1,000 iterations before it.
@@ -205,15 +225,20 @@ simulator, is a repository separate from this one.
 - **One schedule.** One decaying schedule was trained: a cosine to 0.3 of the starting rate at the last iteration; no
   other floor or shape.
 - **Two kinds of card.** The trainings ran on cards with 48 GB and with 24 GB in another host machine, and the check
-  across them does not separate the kind of card from the schedule (Results).
-- **Two trainings not run.** Tracking-only at 14,000 iterations with the decaying schedule at seed 2 and with the
-  constant schedule at seed 3 were not run, so the training-length rule cannot be read for either schedule.
+  across them does not separate the kind of card from the schedule (Results). For the training-length rule the kind of
+  card also differs between the two lengths, at seeds 2 to 4 with the constant schedule and at seeds 0 and 1 with the
+  decaying schedule.
+- **Two trainings made after the others were read.** Tracking-only at 14,000 iterations with the decaying schedule at
+  seed 2 and with the constant schedule at seed 3 were trained after the other 26 trainings had been read, and after the
+  first version of this page had given the tracking error each would need for each outcome of the training-length rule
+  (Changes to the declaration). The rule's outcome for each schedule rests on one of them.
 - **Few trainings.** Every condition, schedule, length and seed has one training, except single-network recovery at
   7,000 iterations at seed 1 (three per schedule) and the sensitivity reading's extra trainings.
 - **Small differences.** Trainings of single-network recovery with the constant schedule at one seed (identical
   arguments except the checkpoint interval of the pair study's) differ by up to 0.00311 m (Table 9).
-- **Rules at 7,000 iterations.** The rules on the tracking error and the tracking cost are declared at 7,000
-  iterations; none is declared for 14,000.
+- **Rules at 7,000 iterations.** The rules on d for the tracking error and for the tracking cost are declared at 7,000
+  iterations; no rule on d is declared for 14,000 iterations (Table 12). The training-length rule compares the tracking
+  cost at 14,000 iterations with that at 7,000.
 - **Earlier revision.** The constant-schedule trainings at 14,000 iterations and seeds 0 and 1 come from an earlier
   revision of the code (revisions table).
 - **Simulation only.** The readings are kinematic readings of simulated trials in MuJoCo Warp; no hardware was used.
@@ -227,7 +252,7 @@ execute, how each differs from this branch's code. This branch adds only this pa
 
 | Revision that ran | What it trained, computed or read | How its code differs from this branch's, in the code those commands execute |
 | --- | --- | --- |
-| 806f97fbea35 | The 26 trainings of this study and the rollouts of their checkpoints; the MoE-actor study's trainings at seeds 2 to 4 | none |
+| 806f97fbea35 | The 28 trainings of this study and the rollouts of their checkpoints; the MoE-actor study's trainings at seeds 2 to 4 | none |
 | 8ad67d9d324c | The MoE-actor study's trainings at seeds 0 and 1, at 7,000 and at 14,000 iterations, and their rollouts | Names in the policy, functions, stored checkpoint keys, per-episode flag, buffer field and log columns of the MoE actor differed; the log columns held the same values in the same order; no cited value depends on these differences |
 | f29424a6666c | The pair study's trainings of single-network recovery (seeds 0 and 1) and the rollouts of their checkpoints at 6,000 and 6,500 iterations (read in Tables 2 and 9 to 11) | This branch adds the MoE actor behind `--moe` and `--moe_expert_hidden` and restructures statements on the path of a single-network training and a rollout; without those options the parameters, random draws and values are the same; no change of behaviour |
 | e692ba9baac8 | The world-model study's trainings of single-network recovery (seeds 0 and 1) and the rollouts of their checkpoints (read in Tables 2 and 9 to 11); `readings.py` and `groups.py` for 2 of the 54 readings of the comparison trainings | Holds the world-model study's code (absent from this branch) behind options these trainings did not pass; this branch's MoE actor is behind `--moe`; without these options both train and roll out the same, same random draws; no change of behaviour |
@@ -241,16 +266,16 @@ those of the pull request revision that the pair-study page names. Fourth row: i
 this branch's executable code. Fifth row: `readings.py` and the modules that `groups.py` imports are this branch's, and
 `groups.py` has this branch's executable code.
 
-The 26 trainings and the readings of all of them ran: each exited with code 0 and without a non-finite update, and all
-78 of their readings exist. The four decaying-schedule trainings at 7,000 iterations and seeds 0 and 1 (both conditions;
+The 28 trainings and the readings of all of them ran: each exited with code 0 and without a non-finite update, and all
+84 of their readings exist. The four decaying-schedule trainings at 7,000 iterations and seeds 0 and 1 (both conditions;
 for single-network recovery at seed 1 the first of its three) ran on RTX 4090 cards with 48 GB, like every
-constant-schedule training of the MoE-actor study; the other 22 ran on RTX 4090 cards with 24 GB, in another host
+constant-schedule training of the MoE-actor study; the other 24 ran on RTX 4090 cards with 24 GB, in another host
 machine. Trainings ran at a 450 W power limit (the pair study's at 350 W); rollouts ran on RTX 3090 cards with 24 GB.
 The memory in use during training is 12,222 to 12,322 MiB for tracking-only and 12,606 to 12,670 MiB for single-network
-recovery; in 7 of the 44 trainings read here (the 26 of this study and 18 comparison trainings) one 5-second sample of
+recovery; in 7 of the 46 trainings read here (the 28 of this study and 18 comparison trainings) one 5-second sample of
 13,672 to 23,440 MiB precedes the first line of the training log, four of the seven on cards with 24 GB (each card has
-24,564 MiB; the largest sample there is 23,440 MiB). No training failed for memory. Two trainings of the declaration
-were not run (Declaration, Conditions).
+24,564 MiB; the largest sample there is 23,440 MiB). No training failed for memory. The last two trainings of the
+declaration ran after the other 26 had been read (Declaration, Changes to the declaration).
 
 **Schedule check.** The stored arguments of the decaying-schedule trainings give `lr` 0.0004, `lr_end` 0.3,
 `lr_decay_iters` equal to the training's iterations (7,000 or 14,000) and `phase` empty. The logged rate is 0.3000 of
@@ -265,9 +290,9 @@ Table 1 gives which kind of card each condition, schedule, length and seed ran o
 | --- | --- | --- | --- | --- | --- |
 | tracking-only and single-network recovery, constant, 7,000 | 48 GB | 48 GB | 48 GB | 48 GB | 48 GB |
 | tracking-only and single-network recovery, decaying, 7,000 | 48 GB | 48 GB | 24 GB | 24 GB | 24 GB |
-| tracking-only, constant, 14,000 | 48 GB | 48 GB | 24 GB | not run | 24 GB |
+| tracking-only, constant, 14,000 | 48 GB | 48 GB | 24 GB | 24 GB | 24 GB |
 | single-network recovery, constant, 14,000 | 48 GB | 48 GB | 24 GB | 24 GB | 24 GB |
-| tracking-only, decaying, 14,000 | 24 GB | 24 GB | not run | 24 GB | 24 GB |
+| tracking-only, decaying, 14,000 | 24 GB | 24 GB | 24 GB | 24 GB | 24 GB |
 | single-network recovery, decaying, 14,000 | 24 GB | 24 GB | 24 GB | 24 GB | 24 GB |
 
 The second and third trainings of single-network recovery with the decaying schedule at seed 1 ran on 24 GB cards, the
@@ -277,7 +302,7 @@ Table 2 gives every training's last checkpoint and the two checkpoints before it
 commanded clips is in metres, the mean of three sets with the smallest and the largest of the sets in brackets; R gives
 the three sets; "500 before" and "1,000 before" are the tracking errors (one set each) at the checkpoints 500 and 1,000
 iterations before the last; "Supplementary" is the supplementary value. The pair study's and the world-model study's
-trainings are named in "Training"; "this study", "first", "second" and "third" are the 26 trainings of this study, and
+trainings are named in "Training"; "this study", "first", "second" and "third" are the 28 trainings of this study, and
 "MoE-actor study's" the trainings read from that study.
 
 | Condition | Schedule | Length | Seed | Training | Card | Tracking error (m), mean (smallest–largest set) | R | 1,000 before | 500 before | Supplementary |
@@ -310,11 +335,13 @@ trainings are named in "Training"; "this study", "first", "second" and "third" a
 | single-network recovery | constant | 7,000 | 4 | MoE-actor study's | 48 GB | 0.03216 (0.03212–0.03221) | 99, 99, 99 | 0.03258 | 0.03251 | 0.03242 |
 | tracking-only | decaying | 14,000 | 0 | this study | 24 GB | 0.02523 (0.02522–0.02524) | 88, 84, 84 | 0.02553 | 0.02543 | 0.02540 |
 | tracking-only | decaying | 14,000 | 1 | this study | 24 GB | 0.02526 (0.02523–0.02529) | 78, 81, 83 | 0.02499 | 0.02516 | 0.02514 |
+| tracking-only | decaying | 14,000 | 2 | this study | 24 GB | 0.02577 (0.02577–0.02578) | 80, 85, 82 | 0.02560 | 0.02582 | 0.02573 |
 | tracking-only | decaying | 14,000 | 3 | this study | 24 GB | 0.02522 (0.02520–0.02523) | 95, 95, 96 | 0.02520 | 0.02497 | 0.02513 |
 | tracking-only | decaying | 14,000 | 4 | this study | 24 GB | 0.02536 (0.02534–0.02539) | 91, 90, 91 | 0.02560 | 0.02550 | 0.02549 |
 | tracking-only | constant | 14,000 | 0 | MoE-actor study's | 48 GB | 0.02524 (0.02520–0.02529) | 63, 73, 62 | 0.02563 | 0.02532 | 0.02540 |
 | tracking-only | constant | 14,000 | 1 | MoE-actor study's | 48 GB | 0.02550 (0.02546–0.02554) | 77, 83, 88 | 0.02590 | 0.02549 | 0.02563 |
 | tracking-only | constant | 14,000 | 2 | this study | 24 GB | 0.02486 (0.02480–0.02495) | 85, 84, 88 | 0.02558 | 0.02556 | 0.02533 |
+| tracking-only | constant | 14,000 | 3 | this study | 24 GB | 0.02512 (0.02509–0.02513) | 88, 87, 92 | 0.02504 | 0.02494 | 0.02503 |
 | tracking-only | constant | 14,000 | 4 | this study | 24 GB | 0.02595 (0.02593–0.02597) | 69, 63, 62 | 0.02619 | 0.02607 | 0.02607 |
 | single-network recovery | decaying | 14,000 | 0 | this study | 24 GB | 0.03236 (0.03232–0.03239) | 98, 98, 98 | 0.03319 | 0.03326 | 0.03294 |
 | single-network recovery | decaying | 14,000 | 1 | this study | 24 GB | 0.03327 (0.03326–0.03328) | 99, 99, 99 | 0.03403 | 0.03340 | 0.03356 |
@@ -346,15 +373,16 @@ schedule at each seed, for single-network recovery.
 | 7,000 | 98.0 / 98.0 | 98.0 / 98.0 | 99.0 / 98.0 | 98.0 / 99.0 | 99.0 / 98.0 | keeps getting up |
 | 14,000 | 98.0 / 98.0 | 98.0 / 99.0 | 99.0 / 99.0 | 98.0 / 98.0 | 99.0 / 98.0 | keeps getting up |
 
-Table 5 gives the inputs of the training-length rule: the tracking cost of single-network recovery in metres at 7,000
-/ at 14,000 iterations at each seed, each against tracking-only of the same seed, length and schedule; "–" is a cost
-that cannot be formed because tracking-only at 14,000 iterations was not run. The last columns are over the seeds that
-have both costs.
+Table 5 reads the training-length rule: the tracking cost of single-network recovery in metres at 7,000 / at 14,000
+iterations at each seed, each against tracking-only of the same seed, length and schedule; the means over seeds 0 to 4;
+r, the mean at 14,000 iterations divided by the mean at 7,000; and the number of seeds at which the cost is lower at
+14,000 iterations. The costs at 14,000 iterations at seed 3 (constant schedule) and at seed 2 (decaying schedule) use
+the two trainings that ran last.
 
-| Schedule | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Seeds with both | Mean cost 7,000 | Mean cost 14,000 | Ratio | Cost lower at 14,000 |
+| Schedule | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Mean cost 7,000 | Mean cost 14,000 | r | Cost lower at 14,000 | Outcome |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| constant | 0.00674 / 0.00666 | 0.00844 / 0.00660 | 0.00572 / 0.00759 | 0.00766 / – | 0.00503 / 0.00490 | 0, 1, 2, 4 | 0.00648 | 0.00644 | 0.993 | 3 of 4 |
-| decaying | 0.00791 / 0.00713 | 0.00702 / 0.00801 | 0.00719 / – | 0.01000 / 0.00721 | 0.00985 / 0.00794 | 0, 1, 3, 4 | 0.00869 | 0.00757 | 0.871 | 3 of 4 |
+| constant | 0.00674 / 0.00666 | 0.00844 / 0.00660 | 0.00572 / 0.00759 | 0.00766 / 0.00681 | 0.00503 / 0.00490 | 0.00672 | 0.00651 | 0.970 | 4 of 5 | is not |
+| decaying | 0.00791 / 0.00713 | 0.00702 / 0.00801 | 0.00719 / 0.00837 | 0.01000 / 0.00721 | 0.00985 / 0.00794 | 0.00839 | 0.00773 | 0.921 | 3 of 5 | is not |
 
 **Outcome: tracking error of tracking-only at 7,000 iterations.** The mean of d is +0.00014 m, below 0.001 m, with d
 positive at 3 of 5 seeds (Table 3): the rule reads "does not lower it". No rule was declared for the decaying schedule
@@ -369,9 +397,18 @@ training at 7,000 iterations on 48 GB cards (Table 7).
 **Outcome: tracking cost of single-network recovery at 7,000 iterations.** The mean of d is -0.00168 m, with d
 positive at 1 of 5 seeds (Table 3): "does not lower it", with the same caveat.
 
-**Outcome: training length.** For either schedule the tracking cost at 14,000 iterations is missing at one seed (the
-constant schedule at seed 3, the decaying schedule at seed 2; Table 5): the rule "cannot be read as declared", and no
-outcome is recorded for either schedule; the caveat below applies to any reading of it.
+**Outcome: training length.** With the constant schedule r is 0.970 and the tracking cost is lower at 14,000 iterations
+at 4 of 5 seeds; with the decaying schedule r is 0.921 and the cost is lower at 3 of 5 seeds (Table 5). Both values of r
+are above 0.8: the rule reads "is not" for both schedules. No rule compares the two values of r, and the MoE-actor
+study's outcome on two seeds stays as that page records it. The outcome is given with two statements. First, the two
+tracking-only trainings that complete the five seeds were trained after the other 26 had been read (Declaration, Changes
+to the declaration). Second, the caveat on the cards applies to the two lengths as follows: both terms of every tracking
+cost come from one kind of card, but between the two lengths the kind differs. With the constant schedule the costs at
+7,000 iterations come from 48 GB cards at every seed and those at 14,000 iterations from 24 GB cards at seeds 2 to 4;
+with the decaying schedule the costs at 7,000 iterations come from 48 GB cards at seeds 0 and 1 and those at 14,000
+iterations from 24 GB cards at every seed (Table 1). The training length is not separated from the kind of card and its
+host at seeds 2 to 4 with the constant schedule and at seeds 0 and 1 with the decaying schedule; at the other seeds both
+lengths ran on one kind of card.
 
 **Outcome: getting up.** At every seed, at 7,000 and at 14,000 iterations, the decaying schedule's R is at least the
 constant schedule's R minus 5 (Table 4); the smallest difference (decaying minus constant) is -1. The rule therefore
@@ -428,8 +465,11 @@ supplementary reading replaces the tracking error by the supplementary value, th
 checkpoint and the two checkpoints before it. Both are exploratory, and the supplementary reading is not read for
 getting up. On the sensitivity reading the getting-up rule also reads "keeps getting up" at both lengths (R with the
 constant / the decaying schedule at 7,000 iterations: 98.7 / 98.0, 98.0 / 98.3, 99.0 / 98.0, 98.0 / 99.0 and 99.0 / 98.0
-at seeds 0 to 4; at 14,000 iterations as in Table 4). Table 8 gives d per seed (metres), the mean and the seeds with d >
-0; all six readings give "does not lower it".
+at seeds 0 to 4; at 14,000 iterations as in Table 4). The training-length rule also reads "is not" for both schedules on
+both readings: on the sensitivity reading r is 0.999 with the constant schedule (cost lower at 14,000 iterations at 4 of
+5 seeds) and 0.921 with the decaying schedule (3 of 5 seeds); on the supplementary reading r is 0.995 (2 of 5 seeds) and
+0.911 (3 of 5 seeds). Table 8 gives d per seed (metres) for the rules at 7,000 iterations, the mean and the seeds with d
+> 0; all six readings give "does not lower it".
 
 | Reading | Quantity | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Mean of d | Seeds with d > 0 | Outcome |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -444,26 +484,26 @@ at seeds 0 to 4; at 14,000 iterations as in Table 4). Table 8 gives d per seed (
 checkpoints it averages; with the decaying schedule at 7,000 iterations the rate at those checkpoints is 0.335, 0.309
 and 0.300 of its start.
 
-**Without a rule.** For single-network recovery at 7,000 iterations the tracking error at the last checkpoint minus
-that 1,000 iterations before it is -0.00224 to +0.00092 m over the 7 decaying-schedule trainings (mean -0.00084 m,
-negative in 5) and -0.00080 to +0.00042 m over the 5 constant-schedule trainings of the MoE-actor study (mean -0.00031
-m, negative in 4). On the sensitivity and the supplementary reading the training-length rule also cannot be read; the
-ratios over the seeds with both costs are 1.032 (constant) and 0.871 (decaying) on the sensitivity reading and 0.985
-and 0.871 on the supplementary reading.
+**Without a rule.** For single-network recovery at 7,000 iterations the tracking error at the last checkpoint minus that
+1,000 iterations before it is -0.00224 to +0.00092 m over the 7 decaying-schedule trainings (mean -0.00084 m, negative
+in 5) and -0.00080 to +0.00042 m over the 5 constant-schedule trainings of the MoE-actor study (mean -0.00031 m,
+negative in 4).
 
-**Without a rule.** The ratio over the seeds that have both costs (Table 5) is 0.993 for the constant schedule (seeds
-0, 1, 2, 4) and 0.871 for the decaying schedule (seeds 0, 1, 3, 4); the two ratios are over different sets of seeds
-and are not compared with each other. This is description, not the declared rule.
+**Without a rule.** Before the two last trainings ran, the first version of this page gave the ratio over the four seeds
+that then had both costs: 0.993 for the constant schedule (seeds 0, 1, 2 and 4; cost lower at 14,000 iterations at 3 of
+4 seeds) and 0.871 for the decaying schedule (seeds 0, 1, 3 and 4; 3 of 4 seeds). On the sensitivity reading these
+ratios are 1.032 and 0.871, on the supplementary reading 0.985 and 0.871. They are description over two different sets
+of seeds, not the declared rule, and Table 5 replaces them.
 
-**Without a rule.** Arithmetic on the declared training-length rule, not an outcome: with the constant schedule r is
-above 0.8 unless the missing tracking cost at seed 3 is below 0.0011 m, that is, unless tracking-only at 14,000
-iterations and seed 3 has a tracking error above 0.0308 m; the four such trainings that exist read 0.02486 to 0.02595
-m. With the decaying schedule r is above 0.8 unless the missing cost at seed 2 is below 0.0033 m, that is, unless
-tracking-only has a tracking error above 0.0309 m; the four that exist read 0.02522 to 0.02536 m. For r of 0.5 or less
-the missing cost would have to be below -0.0090 m (constant) and -0.0093 m (decaying), that is, tracking-only would
-have to read above 0.0409 and 0.0434 m. With a tracking error of the missing tracking-only training anywhere in the
-range of the four that exist, r would be 0.945 to 0.977 with the constant schedule and 0.931 to 0.934 with the
-decaying schedule.
+**Without a rule.** Arithmetic on the declared training-length rule that the first version of this page gave before the
+two last trainings ran, and what the two then read. With the constant schedule, r would be above 0.8 unless the tracking
+cost at seed 3 were below 0.0011 m, that is, unless tracking-only at 14,000 iterations and seed 3 had a tracking error
+above 0.0308 m, and r would be 0.5 or less only with a cost below -0.0090 m, a tracking error above 0.0409 m. The four
+such trainings that existed read 0.02486 to 0.02595 m, a range that would give r of 0.945 to 0.977. The training read
+0.02512 m, inside that range, and r is 0.970. With the decaying schedule, r would be above 0.8 unless the tracking cost
+at seed 2 were below 0.0033 m, a tracking error of tracking-only above 0.0309 m, and 0.5 or less only with a cost below
+-0.0093 m, a tracking error above 0.0434 m. The four that existed read 0.02522 to 0.02536 m, a range that would give r
+of 0.931 to 0.934. The training read 0.02577 m, 0.00041 m above the largest of the four, and r is 0.921.
 
 **Without a rule.** Table 9 reads the repeated trainings of single-network recovery at seed 1 and 7,000 iterations:
 the tracking error over the 34 commanded clips at the last checkpoint in metres, and the largest minus the smallest.
@@ -485,8 +525,8 @@ completed training of the cell, the pair study's and the world-model study's inc
 | --- | --- | --- | --- | --- | --- |
 | tracking-only | constant | 7,000 | 5 | 0.02734 | 0.00021 |
 | tracking-only | decaying | 7,000 | 5 | 0.02719 | 0.00083 |
-| tracking-only | constant | 14,000 | 4 | 0.02539 | 0.00046 |
-| tracking-only | decaying | 14,000 | 4 | 0.02527 | 0.00006 |
+| tracking-only | constant | 14,000 | 5 | 0.02533 | 0.00042 |
+| tracking-only | decaying | 14,000 | 5 | 0.02537 | 0.00023 |
 | single-network recovery | constant | 7,000 | 9 | 0.03414 | 0.00134 |
 | single-network recovery | decaying | 7,000 | 7 | 0.03532 | 0.00083 |
 | single-network recovery | constant | 14,000 | 5 | 0.03185 | 0.00060 |
@@ -503,13 +543,15 @@ recovery, in metres, as the median and the largest over the trainings of each ce
 | constant | 14,000 | 5 | 0.0006 | 0.0009 |
 
 **Without a rule.** Table 12 gives d between the schedules at 14,000 iterations, in metres, for which no rule was
-declared. For single-network recovery d is positive at 0 of 5 seeds; at seeds 2 to 4 both schedules ran on 24 GB
-cards. For tracking-only d exists at seeds 0, 1 and 4 only ("–": one of the two trainings was not run).
+declared. For the tracking error of single-network recovery and for its tracking cost d is positive at 0 of 5 seeds; for
+the tracking error of tracking-only it is positive at 3 of 5. At seeds 2 to 4 both schedules ran on 24 GB cards; at
+seeds 0 and 1 the constant schedule ran on 48 GB cards and the decaying schedule on 24 GB cards.
 
 | Quantity | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Mean of d |
 | --- | --- | --- | --- | --- | --- | --- |
 | tracking error, single-network recovery | -0.00046 | -0.00117 | -0.00169 | -0.00050 | -0.00245 | -0.00125 |
-| tracking error, tracking-only | +0.00001 | +0.00024 | – | – | +0.00059 | +0.00028 |
+| tracking error, tracking-only | +0.00001 | +0.00024 | -0.00091 | -0.00010 | +0.00059 | -0.00003 |
+| tracking cost of single-network recovery | -0.00047 | -0.00141 | -0.00078 | -0.00040 | -0.00304 | -0.00122 |
 
 **What the results do not show.**
 
@@ -517,8 +559,13 @@ cards. For tracking-only d exists at seeds 0, 1 and 4 only ("–": one of the tw
   trainings at seeds 2 to 4 ran on the other kind of card, in the other host machine, than the constant-schedule
   trainings they are compared with, so there the schedule is not separated from the kind of card and its host (Tables
   6 and 7).
-- **Training length.** Whether the tracking cost is a matter of training length is not decided for either schedule;
-  the ratios 0.993 and 0.871 are over four seeds each and not over the same seeds.
+- **Training length.** The rule reads "is not" for both schedules, with two qualifications. Two of the trainings that
+  the rule reads, tracking-only at 14,000 iterations with the decaying schedule at seed 2 and with the constant schedule
+  at seed 3, were made after the other 26 trainings had been read and after the first version of this page had given the
+  tracking error each would need for each outcome. And the kind of card differs between the two lengths, at seeds 2 to 4
+  with the constant schedule and at seeds 0 and 1 with the decaying schedule. No rule compares the two schedules' r
+  (0.970 and 0.921), and the tracking cost at one seed changes by -0.0028 to +0.0019 m from 7,000 to 14,000 iterations
+  (Table 5).
 - **Sign.** The values of d at 7,000 iterations are described by their mean and the number of seeds with d > 0; no
   rule was declared for the decaying schedule raising a value.
 - **Repeated trainings.** Three trainings at one seed per schedule cannot tell whether a schedule changes how far
