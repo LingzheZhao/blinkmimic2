@@ -32,7 +32,8 @@ python tools/rollouts.py --run_dir logs/run_s1 --ckpt 6500 --scene scene.json --
   when the run has one), which `train.py` writes. The motion library is built from them as `tools/evaluate.py` builds
   it, so the scene's rows index the run's library.
 - A checkpoint with `pi`, `iteration` and `args` (`goal_frames`, `hist`, `enc_hidden`, `dec_hidden`, `amp`,
-  `pi_ref_skip`).
+  `pi_ref_skip`, and `obs_ref_pos_lin_vel` when the run has it: the policy's observation then also holds the
+  reference root position and the root linear velocity).
 - A missing file or key raises. The scene is checked against the library before the output directory is made.
 
 ## Environment and policy
@@ -133,7 +134,8 @@ same start and command, not an identical copy; compare counts and averages over 
 - `bodies`: the names of the robot's tracked bodies in the order of the record, and the indices of `pelvis` and
   `torso_link` among them;
 - `settings`: evaluation mode, randomization and reset noise (off), the action noise (0), the policy's goal frames,
-  history and autocast, TF32, the elementwise rotation products, the control period, the termination thresholds, the half-widths of the uniforms and the
+  history and autocast, TF32, the elementwise rotation products, the control period, the termination thresholds, `obs_ref_pos_lin_vel` (whether the observation
+  holds the reference root position and the root linear velocity), the half-widths of the uniforms and the
   versions of torch, warp-lang, mujoco-warp and mjlab.
 
 `rollouts.npz` holds, per control and trial (`[C, T, ...]` with `C` controls, `T` trials and `B` tracked bodies;
@@ -193,7 +195,10 @@ every world of the batch when the pooled contact array overflows.
   root velocity, from its control on, and is not applied after the trial's end;
 - the command line's refusals of an existing output directory and of zero controls;
 - `train.py --motion_dir`: refused with a non-empty `--bones_list`; the library `tools/evaluate.py` builds from such
-  a run's `args.json` is the folder's clips; a folder without motion files is refused.
+  a run's `args.json` is the folder's clips; a folder without motion files is refused;
+- `train.py --obs_ref_pos_lin_vel`: off, the observation and its noise equal the release's bit for bit; on, the two
+  terms against their formulas and their noise widths, a run without the key read as off, and the rollout loop's
+  histories of the wider observation.
 
 They leave out what needs the simulator and a GPU: `rollouts.Simulator` (the placement through `TrackingSim.reset`,
 pushes written to the simulator, the command row held through `TrackingSim.step`, and the reading of MuJoCo Warp's

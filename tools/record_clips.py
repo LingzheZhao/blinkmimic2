@@ -27,7 +27,7 @@ import blinkmimic2.networks as networks
 from blinkmimic2.dr import XiLayout
 from blinkmimic2.env import TrackingSim, make_sim
 from blinkmimic2.kinematics import Kinematics
-from blinkmimic2.mdp import MDP
+from blinkmimic2.mdp import MDP, mdp_kwargs
 from blinkmimic2.motion import MotionLib, run_control_dt
 from blinkmimic2.networks import Policy, policy_kwargs
 from blinkmimic2.robot import get_robot
@@ -49,7 +49,8 @@ motion = MotionLib.load(robot, kin, dev, None, list_path, args.bones_lib or _run
                         control_dt=run_control_dt(_run_args))  # fmt: skip
 os.unlink(list_path)
 assert motion.names == clips
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+          **mdp_kwargs(_run_args))
 C = len(clips)
 R = -(-args.min_worlds // C)
 N = C * R
