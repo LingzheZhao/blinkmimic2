@@ -7,12 +7,12 @@ train.py builds the simulator and trains once its options are parsed, so only it
 the switch needs a GPU."""
 
 import ast
+import copy
 import dataclasses
 import math
 import os
 import subprocess
 import sys
-import types
 import unittest
 
 import torch
@@ -144,7 +144,8 @@ class TestOn(unittest.TestCase):
     def test_a_common_turn_about_z_and_translation_changes_nothing(self):
         S, a, xi, f = states(6)
         Rz, t = rot_z(0.7), torch.tensor([1.5, -2.0, 0.3])
-        turned = types.SimpleNamespace(root_p=MOTION.root_p @ Rz.T + t, root_R=Rz @ MOTION.root_R)
+        turned = copy.copy(MOTION)  # the synthetic library with its reference roots turned and moved
+        turned.root_p, turned.root_R = MOTION.root_p @ Rz.T + t, Rz @ MOTION.root_R
         mdp = MDP(KIN, turned, DEFAULT_Q, LAYOUT.dim, ROBOT.sensing, ref_pos_lin_vel=True)
         p, R, v, w, q, qd = S
         S2 = (p @ Rz.T + t, Rz @ R, v @ Rz.T, w @ Rz.T, q, qd)
