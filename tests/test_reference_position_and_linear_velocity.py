@@ -102,7 +102,8 @@ class TestOff(unittest.TestCase):
         self.assertEqual(mdp.obs_dim, 3 * J + 12)
 
     def test_the_flag_is_off_by_default(self):
-        tree = ast.parse(open(os.path.join(os.path.dirname(blinkmimic2.__file__), "train.py")).read())
+        with open(os.path.join(os.path.dirname(blinkmimic2.__file__), "train.py")) as fh:
+            tree = ast.parse(fh.read())
         calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and getattr(c.func, "attr", None) == "add_argument"
                  and c.args and getattr(c.args[0], "value", None) == "--obs_ref_pos_lin_vel"]  # fmt: skip
         self.assertEqual(len(calls), 1)
