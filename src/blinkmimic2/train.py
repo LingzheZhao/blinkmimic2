@@ -98,7 +98,8 @@ parser.add_argument("--sole_height_min_reference_peak", type=float, default=0.0,
                     help="with --sole_height_reward: metres; the term pays a foot's off-the-floor run of reference "
                          "rows (the runs of --sole_height_max_off_floor_time, found on the contact flags alone) only "
                          "when the reference's sole height reaches at least this value in some row of the run; the "
-                         "contact flags, which --contact_reward reads, are unchanged; 0 (the default) pays every run")
+                         "contact flags, which --contact_reward reads, are unchanged; 0 (the default) or less pays "
+                         "every run")
 # Difference from the release code: the two flags below are not in the release. At 0 (the default) of the weight the
 # reward, the critic's bound and the log lines are those without it, and nothing of the penalty is computed
 parser.add_argument("--asked_torque_penalty", type=float, default=0.0,
@@ -106,25 +107,39 @@ parser.add_argument("--asked_torque_penalty", type=float, default=0.0,
                          "actuators ask: per joint, relu(|kp (target - q) - kd qd| / effort limit - "
                          "--asked_torque_share) (dimensionless), summed over the joints, on the state at the control's "
                          "end and the target of the control's action, times this weight and the control period; the "
-                         "simulator's evaluation reward is unchanged; 0 = off")
+                         "simulator's evaluation reward is unchanged; 0 or less = off")
 parser.add_argument("--asked_torque_share", type=float, default=0.85,
                     help="with --asked_torque_penalty: the share of each joint's effort limit above which the penalty "
                          "charges (mdp.ASKED_TORQUE_SHARE)")
 # Difference from the release code: the two flags below are not in the release. At 0 (the default) of the weight the
 # reward, the critic's bound and the log lines are those without it, and nothing of the penalty is computed
 parser.add_argument("--foot_descent_squared_speed_penalty", type=float, default=0.0,
-                    help="weight of a penalty in imagination (mdp.MDP.reward, w_descent) on each foot's downward speed "
-                         "near the floor: per foot, the square of the downward speed (m/s) of the foot's lowest "
-                         "collision-capsule point times a band factor, 1 at the floor and falling linearly to 0 at "
-                         "--foot_descent_band above it (m^2/s^2), summed over the feet, on the state at the control's "
-                         "end, times this weight and the control period; the simulator's evaluation reward is "
-                         "unchanged; 0 = off")
+                    help="weight of a penalty in imagination (mdp.MDP.reward, w_foot_descent_squared_speed) on each "
+                         "foot's downward speed near the floor: per foot, the square of the downward speed (m/s) of "
+                         "the foot's lowest collision-capsule point times a band factor, 1 at the floor and falling "
+                         "linearly to 0 at --foot_descent_band above it (m^2/s^2), summed over the feet, on the state "
+                         "at the control's end, times this weight and the control period; the simulator's evaluation "
+                         "reward is unchanged; 0 or less = off")
 parser.add_argument("--foot_descent_band", type=float, default=0.04,
-                    help="with --foot_descent_squared_speed_penalty: the height (m) of the lowest capsule point above "
-                         "which the penalty charges nothing (mdp.FOOT_DESCENT_BAND; a foot coming down at 2 m/s moves "
-                         "40 mm in one 20 ms control); the band factor divides by it, so the charge is defined only "
-                         "for a positive band (0 gives a non-finite charge for a foot exactly at the floor, a negative "
-                         "band charges a foot above the floor at the factor 1)")
+                    help="with --foot_descent_squared_speed_penalty or "
+                         "--foot_descent_speed_times_pelvis_descent_speed_penalty (both read it): the height (m) of the "
+                         "lowest capsule point above which the penalties charge nothing (mdp.FOOT_DESCENT_BAND; a foot "
+                         "coming down at 2 m/s moves 40 mm in one 20 ms control); the band factor divides by it, so the "
+                         "charge is defined only for a positive band (0 gives a non-finite charge for a foot exactly at "
+                         "the floor, a negative band charges a foot above the floor at the factor 1)")
+# Difference from the release code: the flag below is not in the release. At 0 (the default) the reward, the critic's
+# bound and the log lines are those without it, and nothing of the penalty is computed
+parser.add_argument("--foot_descent_speed_times_pelvis_descent_speed_penalty", type=float, default=0.0,
+                    help="weight of a penalty in imagination (mdp.MDP.reward, "
+                         "w_foot_descent_speed_times_pelvis_descent_speed) on each "
+                         "foot's downward speed times the pelvis's near the floor: per foot, the downward speed (m/s) "
+                         "of the pelvis origin in the world frame (the state's root linear velocity) times the downward "
+                         "speed (m/s) of the foot's lowest collision-capsule point times the band factor of "
+                         "--foot_descent_band (1 at the floor, falling linearly to 0 at the band's height), in "
+                         "m^2/s^2, summed over the feet, on the state at the control's end, times this weight and the "
+                         "control period; 0 while the pelvis or the foot does not move down; it may be on together "
+                         "with --foot_descent_squared_speed_penalty; the simulator's evaluation reward is unchanged; "
+                         "0 or less = off")
 # ---- schedule ----
 parser.add_argument("--phase", type=str, default=FINAL_PHASE,
                     help="'IT:key=v,...;IT:key=v' sets, from iteration IT on, the keys exam_frac, front_share, fail_penalty, "
@@ -367,13 +382,30 @@ if args.foot_descent_squared_speed_penalty > 0:
         from blinkmimic2.kinematics import foot_capsules
 
         mdp.sole_capsules = foot_capsules(robot, [robot.tracked_bodies[i] for i in FEET], dev)
-    mdp.descent_on, mdp.descent_band = True, args.foot_descent_band
+    mdp.foot_descent_squared_speed_on, mdp.descent_band = True, args.foot_descent_band
     # the critic's bound keeps its formula, as for the asked-torque penalty: the penalty is at most 0 per step
     print(f"foot descent squared speed penalty: weight {args.foot_descent_squared_speed_penalty:g}, band "
           f"{args.foot_descent_band:g} m; critic value bound unchanged", flush=True)  # fmt: skip
 # difference from the release code (--foot_descent_squared_speed_penalty): summed charge means
-DESCENT = torch.zeros(4, device=dev)
-PENALTIES = args.asked_torque_penalty > 0 or args.foot_descent_squared_speed_penalty > 0  # difference: a penalty is on
+FOOT_DESCENT_SQUARED_SPEED = torch.zeros(4, device=dev)
+# difference from the release code (--foot_descent_speed_times_pelvis_descent_speed_penalty; off: nothing is computed)
+if args.foot_descent_speed_times_pelvis_descent_speed_penalty > 0:
+    assert FEET, "--foot_descent_speed_times_pelvis_descent_speed_penalty needs foot bodies (g1)"
+    if mdp.sole_capsules is None:
+        from blinkmimic2.kinematics import foot_capsules
+
+        mdp.sole_capsules = foot_capsules(robot, [robot.tracked_bodies[i] for i in FEET], dev)
+    # the band is the squared penalty's (--foot_descent_band), set here too so that it holds with this penalty alone;
+    # the pelvis's vertical velocity is the state's root linear velocity's z, which is in the world frame
+    mdp.foot_descent_speed_times_pelvis_descent_speed_on, mdp.descent_band = True, args.foot_descent_band
+    # the critic's bound keeps its formula, as for the other penalties: the penalty is at most 0 per step
+    print(f"foot descent speed times pelvis descent speed penalty: weight "
+          f"{args.foot_descent_speed_times_pelvis_descent_speed_penalty:g}, band {args.foot_descent_band:g} m; critic "
+          "value bound unchanged", flush=True)  # fmt: skip
+# difference from the release code (--foot_descent_speed_times_pelvis_descent_speed_penalty): summed charge means
+FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED = torch.zeros(4, device=dev)
+PENALTIES = (args.asked_torque_penalty > 0 or args.foot_descent_squared_speed_penalty > 0
+             or args.foot_descent_speed_times_pelvis_descent_speed_penalty > 0)  # difference: a penalty is on
 
 
 def _contact_bce(logits, S1):
@@ -444,12 +476,14 @@ def _reward_term(S, f, a, a_prev):
 
 
 def _reward_term_penalties(S, f, a, a_prev, xi):
-    """Difference from the release code (--asked_torque_penalty, --foot_descent_squared_speed_penalty; used only when a
-    penalty is on): ``_reward_term`` with the penalties (and the sole-height term if it is on), returning the terms'
-    unweighted values for the log."""
+    """Difference from the release code (--asked_torque_penalty, --foot_descent_squared_speed_penalty,
+    --foot_descent_speed_times_pelvis_descent_speed_penalty; used only when a penalty is on): ``_reward_term`` with the
+    penalties (and the sole-height term if it is on), returning the terms' unweighted values for the log."""
     r, terms = mdp.reward(S, f, a, a_prev, terms=True, w_contact=args.contact_reward, w_sole=args.sole_height_reward,
-                          w_torque=args.asked_torque_penalty, w_descent=args.foot_descent_squared_speed_penalty,
-                          xi=xi)  # fmt: skip
+                          w_torque=args.asked_torque_penalty,
+                          w_foot_descent_squared_speed=args.foot_descent_squared_speed_penalty,
+                          w_foot_descent_speed_times_pelvis_descent_speed=(
+                              args.foot_descent_speed_times_pelvis_descent_speed_penalty), xi=xi)  # fmt: skip
     return r, mdp.soft_termination(S, f, scale=1.0), terms
 
 
@@ -665,7 +699,12 @@ def policy_update():
         if args.asked_torque_penalty > 0:
             TORQUE[0].add_(terms["torque_charge"].detach().mean()), TORQUE[1].add_(1.0)
         if args.foot_descent_squared_speed_penalty > 0:
-            DESCENT[0].add_(terms["descent_charge"].detach().mean()), DESCENT[1].add_(1.0)
+            FOOT_DESCENT_SQUARED_SPEED[0].add_(terms["foot_descent_squared_speed_charge"].detach().mean())
+            FOOT_DESCENT_SQUARED_SPEED[1].add_(1.0)
+        if args.foot_descent_speed_times_pelvis_descent_speed_penalty > 0:
+            FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED[0].add_(
+                terms["foot_descent_speed_times_pelvis_descent_speed_charge"].detach().mean())  # fmt: skip
+            FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED[1].add_(1.0)
     elif args.sole_height_reward > 0:  # difference from the release code: the term's imagined pay is logged (train.log)
         r, d, sole_pay = reward_term(S_all, f_all, flat(As), flat(Aps))
         SOLE[0].add_(sole_pay.detach().mean()), SOLE[1].add_(1.0)
@@ -1084,7 +1123,12 @@ def _collect_core():
         if args.asked_torque_penalty > 0:
             TORQUE[2].add_(charges["torque_charge"].mean()), TORQUE[3].add_(1.0)
         if args.foot_descent_squared_speed_penalty > 0:
-            DESCENT[2].add_(charges["descent_charge"].mean()), DESCENT[3].add_(1.0)
+            FOOT_DESCENT_SQUARED_SPEED[2].add_(charges["foot_descent_squared_speed_charge"].mean())
+            FOOT_DESCENT_SQUARED_SPEED[3].add_(1.0)
+        if args.foot_descent_speed_times_pelvis_descent_speed_penalty > 0:
+            FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED[2].add_(
+                charges["foot_descent_speed_times_pelvis_descent_speed_charge"].mean())  # fmt: skip
+            FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED[3].add_(1.0)
     if N_EX:  # before the resets below, which draw the next exam clips from the updated table
         exam_record(out)
     buffer.add_device(out)
@@ -1443,10 +1487,15 @@ for it in range(start_it, args.iterations):
                   f"simulated {tq[2] / max(tq[3], 1):.5f} (applied action with its exploration noise) per step, "
                   "summed over the joints", flush=True)  # fmt: skip
         if args.foot_descent_squared_speed_penalty > 0:  # difference from the release code: the unweighted charge
-            dc = DESCENT.tolist()
-            DESCENT.zero_()
-            print(f"   foot descent charge | imagined {dc[0] / max(dc[1], 1):.5f} "
+            dc = FOOT_DESCENT_SQUARED_SPEED.tolist()
+            FOOT_DESCENT_SQUARED_SPEED.zero_()
+            print(f"   foot descent squared speed charge | imagined {dc[0] / max(dc[1], 1):.5f} "
                   f"simulated {dc[2] / max(dc[3], 1):.5f} m^2/s^2 per step, summed over the feet", flush=True)
+        if args.foot_descent_speed_times_pelvis_descent_speed_penalty > 0:  # difference from the release code: the
+            fp = FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED.tolist()  # unweighted charge per step
+            FOOT_DESCENT_SPEED_TIMES_PELVIS_DESCENT_SPEED.zero_()
+            print(f"   foot descent speed times pelvis descent speed charge | imagined {fp[0] / max(fp[1], 1):.5f} "
+                  f"simulated {fp[2] / max(fp[3], 1):.5f} m^2/s^2 per step, summed over the feet", flush=True)
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
