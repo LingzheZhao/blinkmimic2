@@ -186,6 +186,12 @@ def regime(recovering, blend_left):
     return torch.where(recovering, RECOVERY, torch.where(blend_left > 0, BLEND, TRACKING))
 
 
+def tracking(state: dict):
+    """Whether controls that start from states of the regime ``state`` (recovery.KEYS, one entry per world) are in the
+    tracking regime (train.py --obs_norm_tracking_regime)."""
+    return regime(state["recovering"], state["blend_left"]) == TRACKING
+
+
 def advance(mdp, rec: Recovery, S1, f1, state: dict):
     """One control's regime rule. ``state`` is the regime of the state the control starts from, ``S1`` the state it
     reaches and ``f1`` the command row after it. In this order:

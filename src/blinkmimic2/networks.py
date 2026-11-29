@@ -56,6 +56,32 @@ class RunningNorm(nn.Module):
             self.var = var
             self.count = tot
 
+    @torch.no_grad()
+    def update_selected(self, x: torch.Tensor, selected: torch.Tensor):
+        """``update`` from the rows of ``x`` where ``selected`` (one flag per row) is true, with fixed tensor shapes and
+        no row indexing, so it can run inside a captured CUDA graph (train.py --obs_norm_tracking_regime). Rows outside
+        the selection have no effect, even when they are not finite. With no row selected the statistics and the count
+        stay as they are. The freeze at ``max_count`` is that of ``update``, in both modes of ``no_sync``."""
+        x = x.reshape(-1, x.shape[-1]).float()
+        keep = selected.reshape(-1, 1)
+        if not RunningNorm.no_sync and self.count >= self.max_count:
+            return
+        n = keep.sum().float()
+        n1 = torch.clamp(n, min=1.0)  # the divisor; equal to n whenever a row is selected
+        m = torch.where(keep, x, 0.0).sum(0) / n1
+        v = (torch.where(keep, x - m, 0.0) ** 2).sum(0) / n1
+        tot = self.count + n
+        tot1 = torch.clamp(tot, min=1.0)  # equal to tot whenever a row is selected
+        delta = m - self.mean
+        mean = self.mean + delta * n / tot1
+        var = (self.var * self.count + v * n + delta**2 * self.count * n / tot1) / tot1
+        live = n > 0
+        if RunningNorm.no_sync:
+            live = live & (self.count < self.max_count)
+        self.mean.copy_(torch.where(live, mean, self.mean))
+        self.var.copy_(torch.where(live, var, self.var))
+        self.count.copy_(torch.where(live, tot, self.count))
+
     def forward(self, x):
         return (x - self.mean) / torch.sqrt(self.var + self.eps**2)
 

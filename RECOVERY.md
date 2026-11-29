@@ -275,6 +275,24 @@ recovery controls whose episode keeps the tracking target).
 the experts and the mixing network from it, so `tools/rollouts.py`, `tools/evaluate.py`, `tools/record_clips.py` and
 `tools/avg_ckpt.py` read such a checkpoint as any other. The exported policy is one network; it reads no regime.
 
+## Observation normalizer from the tracking regime (`--obs_norm_tracking_regime`)
+
+The policy standardizes its observation with running statistics, a mean and a variance per entry (`pi.obs_norm`), which
+the collection step updates from the observation of every collected control. With `--obs_norm_tracking_regime`, given
+with the recovery options (refused without them, since without them every control is in the tracking regime), the
+statistics and their count are updated only from the observations of controls in the tracking regime: the regime of
+the state the observation is taken from, control by control (Order inside a control). It is the regime that
+`recovery_collected_share_tracking` counts for the same rows. Recovery and blend controls do not enter; a collection
+step with no tracking control leaves the statistics and the count as they are. The selection is a mask of fixed shape
+(`RunningNorm.update_selected`), so the step stays captured, and the freeze at the normalizer's largest count is that
+of the existing update. Nothing else changes: the policy's goal normalizer, the critic's normalizer and the world
+model's three normalizers are updated from every collected control as before, the normalized observation is not
+clamped, and the averaged policy follows the trained policy's statistics as before. Without the option the trainer
+runs the existing update, and `args.json` holds no such key; with it `args.json` holds
+`"obs_norm_tracking_regime": true`. `tests/test_obs_norm.py` covers the update on the CPU, and runs the trainer's
+own collection step (`_collect_core`, taken from `train.py` and run on stand-ins) to check that the rows it selects
+are those its log counts as tracking.
+
 ## Known limit: the pelvis heading
 
 The release takes a heading frame from the horizontal projection of the pelvis x axis (`rotations.yaw_mat`). Measured

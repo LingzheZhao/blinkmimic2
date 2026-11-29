@@ -140,6 +140,10 @@ parser.add_argument("--moe", action="store_true", default=argparse.SUPPRESS,
 parser.add_argument("--moe_expert_hidden", type=str, default=argparse.SUPPRESS,
                     help="hidden widths of each MoE expert (needs --moe; default: every --dec_hidden width halved, "
                          "1024,512,256,128 at the default --dec_hidden)")
+# ---- observation normalizer (RECOVERY.md): needs the recovery options (absent from args.json without it) ----
+parser.add_argument("--obs_norm_tracking_regime", action="store_true", default=argparse.SUPPRESS,
+                    help="update the policy's observation normalizer only from the observations of collected controls "
+                         "in the tracking regime (needs the recovery options)")
 args = parser.parse_args()
 if args.motion_dir and args.bones_list:
     parser.error("--motion_dir is read only with an empty --bones_list (--bones_list=)")
@@ -173,6 +177,10 @@ if MOE and REC_SETTINGS is None:
     parser.error("--moe needs the recovery options: the mixing targets come from the regime of each imagined control")
 if getattr(args, "moe_expert_hidden", None) is not None and not MOE:
     parser.error("--moe_expert_hidden needs --moe")
+OBS_NORM_TRACKING = getattr(args, "obs_norm_tracking_regime", False)  # --obs_norm_tracking_regime
+if OBS_NORM_TRACKING and REC_SETTINGS is None:
+    parser.error("--obs_norm_tracking_regime needs the recovery options: without them every control is in the tracking "
+                 "regime")
 if REC_SETTINGS is not None:  # options that read the command row as if the body followed it (RECOVERY.md)
     _refused = {"--exam_frac != 0": args.exam_frac != 0, "--front_share != 0": args.front_share != 0,
                 "--fail_penalty != 0": args.fail_penalty != 0, "--wstream_frac != 0": args.wstream_frac != 0,
@@ -1032,7 +1040,11 @@ def _collect_core():
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
+    if OBS_NORM_TRACKING:  # only rows in the tracking regime; env.regime is here the regime of the state o is taken
+        # from, which step_core below copies into out and SIM_COUNTS counts (recovering, blend_left)
+        pi.obs_norm.update_selected(o, recovery.tracking(env.regime))
+    else:
+        pi.obs_norm.update(o)
     pi.goal_norm.update(g)
     a = pi(oh_new, g)
     a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
