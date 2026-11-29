@@ -56,6 +56,38 @@ def sole_height(bp: torch.Tensor, bR: torch.Tensor, ends: torch.Tensor, radius: 
     return (z - radius).amin(-1)
 
 
+def sole_height_and_speed(bp, bR, bv, bw, ends, radius) -> tuple[torch.Tensor, torch.Tensor]:
+    """Difference from the release code (train.py --foot_descent_squared_speed_penalty): ``sole_height`` with the
+    vertical velocity of that lowest point, both (..., F), from the feet's world positions bp, rotations bR, link-origin
+    linear velocities bv and angular velocities bw (..., F, 3) (Kinematics.forward). The lowest point of a capsule lies
+    one radius straight below its lower end point, so its vertical velocity is the end point's: v_z + (w x r)_z with r =
+    R e the end point's offset from the link origin in world axes."""
+    r = torch.einsum("...fij,fej->...fei", bR, ends)  # end points' offsets from the link origin, world axes
+    low = bp[..., 2:3] + r[..., 2] - radius  # (..., F, E): each end point's lowest capsule point
+    vz = bv[..., 2:3] + bw[..., 0:1] * r[..., 1] - bw[..., 1:2] * r[..., 0]  # (w x r)_z
+    i = low.argmin(-1, keepdim=True)
+    return low.gather(-1, i).squeeze(-1), vz.gather(-1, i).squeeze(-1)
+
+
+FOOT_DESCENT_BAND = 0.04
+"""Difference from the release code (train.py --foot_descent_band, used only with --foot_descent_squared_speed_penalty
+> 0): the default height in metres above the floor under which the foot-descent penalty charges the square of a foot's
+downward speed (MDP.reward). One 20 ms control carries a foot coming down at 2 m/s through 40 mm, so with a band of 40
+mm a foot landing at under 2 m/s has a state inside the band above the floor (at 2 m/s that state can sit at the band's
+top, factor 0); the first state at or below the floor is charged at the factor 1 at any speed."""
+
+
+def foot_descent_charge(h: torch.Tensor, vz: torch.Tensor, band: float) -> torch.Tensor:
+    """Difference from the release code (train.py --foot_descent_squared_speed_penalty): the unweighted charge of the
+    foot-descent penalty, summed over the feet, in m^2/s^2: relu(-vz)^2 x clamp(1 - h / band, 0, 1), h the height of
+    each foot's lowest collision-capsule point (a foot sunk below the floor counts as at the floor) and vz its vertical
+    velocity (m/s). Summed over the states of a descent through the band at a steady downward speed v, times the
+    control period, it is about v x band / 2 (m^2/s): it grows with the speed, where relu(-vz) alone would sum to about
+    band / 2 (m) whatever the speed. The band factor divides by ``band``, so the charge is defined for a positive band
+    only."""
+    return (torch.relu(-vz) ** 2 * (1 - h / band).clamp(0.0, 1.0)).sum(-1)
+
+
 ASKED_TORQUE_SHARE = 0.85
 """Difference from the release code (train.py --asked_torque_share, used only with --asked_torque_penalty > 0): the
 default share of each joint's effort limit above which the asked-torque penalty charges (MDP.reward)."""
@@ -150,6 +182,10 @@ class MDP:
         self.torque_share = ASKED_TORQUE_SHARE
         self.action_scale: torch.Tensor | None = None
         self.actuator_gains: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        # Difference from the release code (train.py --foot_descent_squared_speed_penalty): the penalty's band (m), set
+        # by the trainer when the penalty is on (it also sets sole_capsules then)
+        self.descent_on = False
+        self.descent_band = FOOT_DESCENT_BAND
 
     # ---------------- observation ----------------
     def root_offset(self, S, f) -> torch.Tensor:
@@ -177,7 +213,7 @@ class MDP:
 
     # ---------------- reward / termination ----------------
     def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, w_sole: float = 0.0,
-               w_torque: float = 0.0, xi=None):  # fmt: skip
+               w_torque: float = 0.0, w_descent: float = 0.0, xi=None):  # fmt: skip
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds a contact term: a smooth foot-contact indicator (ankle-roll
@@ -205,7 +241,14 @@ class MDP:
         TrackingSim.step_core forms it, + action scale x a), as a share of its effort limit, above ``self.torque_share``
         (``asked_torque_charge``; train.py --asked_torque_share); it needs ``xi``. It is added in imagination only
         (train.py), as the contact and sole-height terms are. With ``terms``, its unweighted charge is returned as
-        "torque_charge"."""
+        "torque_charge".
+
+        Difference from the release code (train.py --foot_descent_squared_speed_penalty; ``w_descent = 0``, the
+        default, leaves the reward above): ``w_descent`` > 0 subtracts, times w_descent and dt, the foot-descent charge
+        at the state S at the end of the control: per foot, the square of the downward speed of the foot's lowest
+        collision-capsule point times a band factor, 1 at or below the floor and falling linearly to 0 at
+        ``self.descent_band`` metres above it (``foot_descent_charge``, m^2/s^2; train.py --foot_descent_band). It is
+        added in imagination only (train.py). With ``terms``, its unweighted charge is returned as "descent_charge"."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
@@ -247,7 +290,10 @@ class MDP:
         if w_torque > 0:  # difference from the release code (--asked_torque_penalty; off: this block is skipped)
             torque_charge = self._asked_torque_charge(q, qd, a, xi)
             r = r - w_torque * torque_charge * CONTROL_DT
-        if terms and w_torque > 0:  # difference from the release code: the fork's terms' values
+        if w_descent > 0:  # difference from the release code (--foot_descent_squared_speed_penalty; off: skipped)
+            descent_charge = self._foot_descent_charge(bp, bR, bv, bw)
+            r = r - w_descent * descent_charge * CONTROL_DT
+        if terms and (w_torque > 0 or w_descent > 0):  # difference from the release code: the fork's terms' values
             return r, {
                 "track": r_track * CONTROL_DT,
                 "e_body_pos": e_pos,
@@ -257,6 +303,7 @@ class MDP:
                 "joint_limit": r_lim,
                 **({"sole_pay": sole_pay} if w_sole > 0 else {}),
                 **({"torque_charge": torque_charge} if w_torque > 0 else {}),
+                **({"descent_charge": descent_charge} if w_descent > 0 else {}),
             }
         if terms and w_sole > 0:  # difference from the release code (--sole_height_reward): the term's unweighted pay
             return r, {
@@ -303,13 +350,26 @@ class MDP:
         target = self.default_q + xi[..., 1 : 1 + q.shape[-1]] + self.action_scale * a
         return asked_torque_charge(q, qd, target, self.actuator_gains, self.torque_share)
 
+    def _foot_descent_charge(self, bp, bR, bv, bw) -> torch.Tensor:
+        """Difference from the release code (train.py --foot_descent_squared_speed_penalty): ``foot_descent_charge`` of
+        the feet's lowest collision-capsule points, from the tracked bodies' kinematics bp, bR, bv, bw
+        (Kinematics.forward)."""
+        ends, radius = self.sole_capsules
+        h, vz = sole_height_and_speed(bp[..., self.feet, :], bR[..., self.feet, :, :], bv[..., self.feet, :],
+                                      bw[..., self.feet, :], ends, radius)  # fmt: skip
+        return foot_descent_charge(h, vz, self.descent_band)
+
     def penalty_charges(self, S, a, xi) -> dict[str, torch.Tensor]:
-        """Difference from the release code (train.py --asked_torque_penalty; the trainer logs them): the unweighted
-        charges of the penalties that are on (``self.torque_on``, set by the trainer) at state S for action a and
-        simulator context xi, by the names MDP.reward(terms=True) gives them."""
+        """Difference from the release code (train.py --asked_torque_penalty, --foot_descent_squared_speed_penalty; the
+        trainer logs them): the unweighted charges of the penalties that are on (``self.torque_on``,
+        ``self.descent_on``, set by the trainer) at state S for action a and simulator context xi, by the names
+        MDP.reward(terms=True) gives them."""
         out = {}
         if self.torque_on:
             out["torque_charge"] = self._asked_torque_charge(S[4], S[5], a, xi)
+        if self.descent_on:
+            bp, bR, bv, bw = self.kin.forward(*S)
+            out["descent_charge"] = self._foot_descent_charge(bp, bR, bv, bw)
         return out
 
     def termination(self, S, f) -> torch.Tensor:
