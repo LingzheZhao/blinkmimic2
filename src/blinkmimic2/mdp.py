@@ -56,6 +56,21 @@ def sole_height(bp: torch.Tensor, bR: torch.Tensor, ends: torch.Tensor, radius: 
     return (z - radius).amin(-1)
 
 
+ASKED_TORQUE_SHARE = 0.85
+"""Difference from the release code (train.py --asked_torque_share, used only with --asked_torque_penalty > 0): the
+default share of each joint's effort limit above which the asked-torque penalty charges (MDP.reward)."""
+
+
+def asked_torque_charge(q, qd, target, gains: tuple[torch.Tensor, torch.Tensor, torch.Tensor], share: float):
+    """Difference from the release code (train.py --asked_torque_penalty): the unweighted charge of the asked-torque
+    penalty, summed over the joints (dimensionless): relu(|kp (target - q) - kd qd| / limit - share), the torque each
+    position actuator asks for at joint positions q and speeds qd (..., J) toward its target, as a share of its effort
+    limit, above ``share``. ``gains``: kp, kd and the effort limit per joint (robot.joint_actuator_gains). The simulator
+    clips the applied torque at the limit; the asked torque is not clipped."""
+    kp, kd, limit = gains
+    return torch.relu((kp * (target - q) - kd * qd).abs() / limit - share).sum(-1)
+
+
 @dataclass
 class RewardCfg:
     body_pos_std: float = 0.3
@@ -128,6 +143,13 @@ class MDP:
         # Difference from the release code (train.py --sole_height_reward): the feet's collision capsules (end points in
         # the foot's frame and radii, kinematics.foot_capsules), set by the trainer when the sole-height term is on
         self.sole_capsules: tuple[torch.Tensor, torch.Tensor] | None = None
+        # Difference from the release code (train.py --asked_torque_penalty): the penalty's share, each joint's action
+        # scale and the position actuators' gains and effort limits (robot.joint_actuator_gains), set by the trainer
+        # when the penalty is on
+        self.torque_on = False
+        self.torque_share = ASKED_TORQUE_SHARE
+        self.action_scale: torch.Tensor | None = None
+        self.actuator_gains: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     # ---------------- observation ----------------
     def root_offset(self, S, f) -> torch.Tensor:
@@ -154,7 +176,8 @@ class MDP:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
 
     # ---------------- reward / termination ----------------
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, w_sole: float = 0.0):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, w_sole: float = 0.0,
+               w_torque: float = 0.0, xi=None):  # fmt: skip
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds a contact term: a smooth foot-contact indicator (ankle-roll
@@ -173,7 +196,16 @@ class MDP:
         (MotionLib.ref_sole_target, ref_sole_gate). Like the contact term it is added in imagination only (train.py), so
         the simulator's evaluation reward stays the release's. With ``terms``, its unweighted pay is returned as
         "sole_pay". With train.py's --sole_height_min_reference_peak > 0, ``ref_sole_gate`` also leaves out each
-        off-the-floor run in which the reference's sole stays below that height (MotionLib.set_ref_sole_height)."""
+        off-the-floor run in which the reference's sole stays below that height (MotionLib.set_ref_sole_height).
+
+        Difference from the release code (train.py --asked_torque_penalty; ``w_torque = 0``, the default, leaves the
+        reward above): ``w_torque`` > 0 subtracts, times w_torque and dt, the asked-torque charge at the state S at the
+        end of the control (the state every other term reads): per joint, the torque the position actuator asks at S
+        toward the target of action ``a`` (default pose + the encoder offset of the simulator context ``xi``, as
+        TrackingSim.step_core forms it, + action scale x a), as a share of its effort limit, above ``self.torque_share``
+        (``asked_torque_charge``; train.py --asked_torque_share); it needs ``xi``. It is added in imagination only
+        (train.py), as the contact and sole-height terms are. With ``terms``, its unweighted charge is returned as
+        "torque_charge"."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
@@ -212,6 +244,20 @@ class MDP:
         if w_sole > 0:  # difference from the release code (--sole_height_reward; off: this block is skipped)
             sole_pay = self._sole_pay(bp, bR, f)
             r = r + w_sole * sole_pay * CONTROL_DT
+        if w_torque > 0:  # difference from the release code (--asked_torque_penalty; off: this block is skipped)
+            torque_charge = self._asked_torque_charge(q, qd, a, xi)
+            r = r - w_torque * torque_charge * CONTROL_DT
+        if terms and w_torque > 0:  # difference from the release code: the fork's terms' values
+            return r, {
+                "track": r_track * CONTROL_DT,
+                "e_body_pos": e_pos,
+                "e_body_ori": e_ori,
+                "e_root_pos": e_rp,
+                "action_rate": r_rate,
+                "joint_limit": r_lim,
+                **({"sole_pay": sole_pay} if w_sole > 0 else {}),
+                **({"torque_charge": torque_charge} if w_torque > 0 else {}),
+            }
         if terms and w_sole > 0:  # difference from the release code (--sole_height_reward): the term's unweighted pay
             return r, {
                 "track": r_track * CONTROL_DT,
@@ -249,6 +295,22 @@ class MDP:
         S against reference frame f."""
         bp, bR, _, _ = self.kin.forward(*S)
         return self._sole_pay(bp, bR, f)
+
+    def _asked_torque_charge(self, q, qd, a, xi) -> torch.Tensor:
+        """Difference from the release code (train.py --asked_torque_penalty): ``asked_torque_charge`` at joint
+        positions q and speeds qd toward the actuators' target of action a in simulator context xi."""
+        # the actuator's target as TrackingSim.step_core forms it: default pose + encoder offset (xi) + scale x action
+        target = self.default_q + xi[..., 1 : 1 + q.shape[-1]] + self.action_scale * a
+        return asked_torque_charge(q, qd, target, self.actuator_gains, self.torque_share)
+
+    def penalty_charges(self, S, a, xi) -> dict[str, torch.Tensor]:
+        """Difference from the release code (train.py --asked_torque_penalty; the trainer logs them): the unweighted
+        charges of the penalties that are on (``self.torque_on``, set by the trainer) at state S for action a and
+        simulator context xi, by the names MDP.reward(terms=True) gives them."""
+        out = {}
+        if self.torque_on:
+            out["torque_charge"] = self._asked_torque_charge(S[4], S[5], a, xi)
+        return out
 
     def termination(self, S, f) -> torch.Tensor:
         p, R = S[0], S[1]

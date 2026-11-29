@@ -99,6 +99,17 @@ parser.add_argument("--sole_height_min_reference_peak", type=float, default=0.0,
                          "rows (the runs of --sole_height_max_off_floor_time, found on the contact flags alone) only "
                          "when the reference's sole height reaches at least this value in some row of the run; the "
                          "contact flags, which --contact_reward reads, are unchanged; 0 (the default) pays every run")
+# Difference from the release code: the two flags below are not in the release. At 0 (the default) of the weight the
+# reward, the critic's bound and the log lines are those without it, and nothing of the penalty is computed
+parser.add_argument("--asked_torque_penalty", type=float, default=0.0,
+                    help="weight of a penalty in imagination (mdp.MDP.reward, w_torque) on the torque the position "
+                         "actuators ask: per joint, relu(|kp (target - q) - kd qd| / effort limit - "
+                         "--asked_torque_share) (dimensionless), summed over the joints, on the state at the control's "
+                         "end and the target of the control's action, times this weight and the control period; the "
+                         "simulator's evaluation reward is unchanged; 0 = off")
+parser.add_argument("--asked_torque_share", type=float, default=0.85,
+                    help="with --asked_torque_penalty: the share of each joint's effort limit above which the penalty "
+                         "charges (mdp.ASKED_TORQUE_SHARE)")
 # ---- schedule ----
 parser.add_argument("--phase", type=str, default=FINAL_PHASE,
                     help="'IT:key=v,...;IT:key=v' sets, from iteration IT on, the keys exam_frac, front_share, fail_penalty, "
@@ -321,6 +332,20 @@ if args.sole_height_reward > 0:  # difference from the release code (--sole_heig
         if len(runs) > 20:
             print(f"   left unpaid by the reference peak: {len(runs) - 20} more runs", flush=True)
 SOLE = torch.zeros(4, device=dev)  # difference from the release code (--sole_height_reward): summed pay means, counts
+if args.asked_torque_penalty > 0:  # difference from the release code (--asked_torque_penalty; off: nothing is computed)
+    from blinkmimic2.robot import joint_actuator_gains
+
+    # the target sum of TrackingSim.step_core: default pose + xi's encoder offsets (xi[:, 1 : 1 + J]) + scale x a
+    assert layout.slices["joint_offset"] == slice(1, 1 + J), layout.slices["joint_offset"]
+    mdp.torque_on, mdp.torque_share = True, args.asked_torque_share
+    mdp.action_scale = torch.tensor(robot.action_scale_list(), device=dev)
+    mdp.actuator_gains = tuple(torch.tensor(x, device=dev) for x in joint_actuator_gains(robot))
+    # the critic's bound keeps its formula: the penalty is at most 0 per step, so the largest per-step reward, which the
+    # bound divides by 1 - gamma, is unchanged; nothing bounds the value from below, as in the release
+    print(f"asked torque penalty: weight {args.asked_torque_penalty:g}, share {args.asked_torque_share:g} of each "
+          "joint's effort limit; critic value bound unchanged", flush=True)  # fmt: skip
+TORQUE = torch.zeros(4, device=dev)  # difference from the release code (--asked_torque_penalty): summed charge means
+PENALTIES = args.asked_torque_penalty > 0  # difference from the release code: a penalty of the fork is on
 
 
 def _contact_bce(logits, S1):
@@ -390,6 +415,14 @@ def _reward_term(S, f, a, a_prev):
     return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f, scale=1.0)
 
 
+def _reward_term_penalties(S, f, a, a_prev, xi):
+    """Difference from the release code (--asked_torque_penalty; used only when a penalty is on): ``_reward_term`` with
+    the penalties (and the sole-height term if it is on), returning the terms' unweighted values for the log."""
+    r, terms = mdp.reward(S, f, a, a_prev, terms=True, w_contact=args.contact_reward, w_sole=args.sole_height_reward,
+                          w_torque=args.asked_torque_penalty, xi=xi)  # fmt: skip
+    return r, mdp.soft_termination(S, f, scale=1.0), terms
+
+
 def _gae_targets(V, rews, dones):
     """GAE(lambda) returns over the imagined transitions; V is (H+1, B), bootstrapped from V[-1]."""
     R = V[-1]
@@ -418,6 +451,7 @@ imag_step = torch.compile(_imag_step)
 imag_step_z = torch.compile(_imag_step_z)
 imag_step_sensed = torch.compile(_imag_step_sensed)
 reward_term = torch.compile(_reward_term)
+reward_term_penalties = torch.compile(_reward_term_penalties) if PENALTIES else None  # difference from the release code
 critic_input_c = torch.compile(_critic_input)
 wm_norm_data_c = torch.compile(_wm_norm_data)
 gae_targets_c = torch.compile(_gae_targets)
@@ -592,7 +626,15 @@ def policy_update():
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
     f_all = flat(Fs)
-    if args.sole_height_reward > 0:  # difference from the release code: the term's imagined pay is logged (train.log)
+    if PENALTIES:  # difference from the release code: the penalties; their imagined charges are logged (train.log)
+        # the simulator context is constant over the horizon
+        xi_all = xi.unsqueeze(0).expand(HZ, -1, -1).flatten(0, 1) if args.asked_torque_penalty > 0 else None
+        r, d, terms = reward_term_penalties(S_all, f_all, flat(As), flat(Aps), xi_all)
+        if args.sole_height_reward > 0:
+            SOLE[0].add_(terms["sole_pay"].detach().mean()), SOLE[1].add_(1.0)
+        if args.asked_torque_penalty > 0:
+            TORQUE[0].add_(terms["torque_charge"].detach().mean()), TORQUE[1].add_(1.0)
+    elif args.sole_height_reward > 0:  # difference from the release code: the term's imagined pay is logged (train.log)
         r, d, sole_pay = reward_term(S_all, f_all, flat(As), flat(Aps))
         SOLE[0].add_(sole_pay.detach().mean()), SOLE[1].add_(1.0)
     else:
@@ -681,6 +723,8 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 if args.sole_height_reward > 0:  # difference from the release code: the logged pay on the simulator's states, compiled
     mdp.sole_pay = torch.compile(mdp.sole_pay)  # as mdp.reward, so that the collection step's CUDA graph can capture it
+if PENALTIES:  # difference from the release code: the penalties' logged charges on the simulator's states, compiled
+    mdp.penalty_charges = torch.compile(mdp.penalty_charges)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset, bin_fix=True)
 env.aprev_ref = args.reset_aprev_ref
@@ -1001,6 +1045,12 @@ def _collect_core():
     out = env.step_core(a)
     if args.sole_height_reward > 0:  # difference from the release code: the term's pay on the simulator's states (log only)
         SOLE[2].add_(mdp.sole_pay(unflatten_state(out["s1"]), out["f"] + 1).mean()), SOLE[3].add_(1.0)
+    if PENALTIES:  # difference from the release code: the penalties' charges on the simulator's states (log only)
+        # out["a"] is the applied action, exploration noise and clamping included, which the asked torque reads; the
+        # imagined charge (policy_update) reads the policy's action without noise
+        charges = mdp.penalty_charges(unflatten_state(out["s1"]), out["a"], out["xi"])
+        if args.asked_torque_penalty > 0:
+            TORQUE[2].add_(charges["torque_charge"].mean()), TORQUE[3].add_(1.0)
     if N_EX:  # before the resets below, which draw the next exam clips from the updated table
         exam_record(out)
     buffer.add_device(out)
@@ -1351,6 +1401,13 @@ for it in range(start_it, args.iterations):
             SOLE.zero_()
             print(f"   sole height pay | imagined {sl[0] / max(sl[1], 1):.4f} simulated {sl[2] / max(sl[3], 1):.4f} "
                   "per step, summed over the feet", flush=True)
+        if args.asked_torque_penalty > 0:  # difference from the release code: the penalty's unweighted charge per step
+            tq = TORQUE.tolist()
+            TORQUE.zero_()
+            # imagined: the policy's action without exploration noise; simulated: the applied action, noise included
+            print(f"   asked torque charge | imagined {tq[0] / max(tq[1], 1):.5f} (noise-free action) "
+                  f"simulated {tq[2] / max(tq[3], 1):.5f} (applied action with its exploration noise) per step, "
+                  "summed over the joints", flush=True)  # fmt: skip
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}

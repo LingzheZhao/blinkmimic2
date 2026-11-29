@@ -76,6 +76,27 @@ class RobotSpec:
         return art is not None and any(act.delay_max_lag > 0 for act in art.actuators)
 
 
+def joint_actuator_gains(robot: RobotSpec) -> tuple[list[float], list[float], list[float]]:
+    """Difference from the release code (train.py --asked_torque_penalty; the release has no such function): the
+    position gain kp, damping gain kd and effort limit of the actuator of each joint, in ``joint_names`` order, from the
+    robot's actuator configurations (``robot_cfg().articulation.actuators``, from which the simulated entity builds its
+    MuJoCo position actuators: torque kp (target - q) - kd qd, clipped at the effort limit). A joint that no actuator
+    or more than one actuator names, or whose actuator has no stiffness, damping and effort limit, has no gains to read
+    and raises."""
+    acts = robot.robot_cfg().articulation.actuators
+    kp, kd, limit = [], [], []
+    for name in robot.joint_names:
+        found = [act for act in acts if any(re.fullmatch(p, name) for p in act.target_names_expr)]
+        if len(found) != 1:
+            raise ValueError(f"joint {name}: {len(found)} actuators name it")
+        act = found[0]
+        values = [getattr(act, k, None) for k in ("stiffness", "damping", "effort_limit")]
+        if any(v is None for v in values) or values[0] <= 0 or values[1] < 0 or values[2] <= 0:
+            raise ValueError(f"joint {name}: actuator {type(act).__name__} has no position gains and effort limit")
+        kp.append(float(values[0])), kd.append(float(values[1])), limit.append(float(values[2]))
+    return kp, kd, limit
+
+
 def get_robot(name: str) -> RobotSpec:
     """Load ``blinkmimic2.<name>.<name>_constants.SPEC``."""
     return importlib.import_module(f"blinkmimic2.{name}.{name}_constants").SPEC
