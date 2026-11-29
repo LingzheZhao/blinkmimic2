@@ -199,7 +199,8 @@ class MotionLib:
         self.ref_contact = ((z < floor + margin) & (vh < vmax)).float()
 
     def set_ref_sole_height(self, feet: list[int], ends: torch.Tensor, radius: torch.Tensor,
-                            max_off_floor_frames: float = math.inf, target_offset: float = 0.0) -> None:
+                            max_off_floor_frames: float = math.inf, target_offset: float = 0.0,
+                            min_reference_peak: float = 0.0) -> None:  # fmt: skip
         """Difference from the release code (train.py --sole_height_reward; the release has no such method, and the
         trainer calls it only when the term is on), after set_ref_contact. Sets three per-frame arrays (num_frames,
         len(feet)):
@@ -207,10 +208,18 @@ class MotionLib:
           point (mdp.sole_height; ``ends`` and ``radius`` from kinematics.foot_capsules), clamped at 0;
         - ``ref_sole_gate``: 1 where the sole-height term pays that foot: the reference contact flag reads the foot off
           the floor (ref_contact 0) in a run of consecutive such frames of one clip at most ``max_off_floor_frames``
-          long (a clip's first and last frames end a run). inf: every frame the flag reads off the floor. The runs are
+          long (a clip's first and last frames end a run). inf: every frame the flag reads off the floor. With
+          ``min_reference_peak`` > 0 (m; train.py --sole_height_min_reference_peak; 0, the default, keeps every run) a
+          run is kept only when ``ref_sole_height`` reaches at least that value in some frame of the run. The runs are
           found on the contact flags alone; ``target_offset`` then removes rows from them (``_lower_sole_target``);
         - ``ref_sole_target``: the height up to which the term pays, ``ref_sole_height`` lowered by ``target_offset``
-          (m; train.py --sole_height_target_offset; 0, the default, leaves it ``ref_sole_height`` itself)."""
+          (m; train.py --sole_height_target_offset; 0, the default, leaves it ``ref_sole_height`` itself).
+        With ``min_reference_peak`` > 0 it also sets ``ref_sole_rows_under_peak``, the number of foot-rows that the term
+        would pay without the peak (runs kept by ``max_off_floor_frames``, rows the target offset keeps) and the peak
+        leaves unpaid, and ``ref_sole_runs_under_peak``, those rows' runs, one entry per distinct run of a clip: (clip
+        name, foot index in ``feet``, the run's first and last row in the clip, the reference's highest sole in the run
+        in m, the number of list lines whose clip holds that run). The contact flags (ref_contact), which the contact
+        term reads, are not changed."""
         from .mdp import sole_height
 
         hs = []
@@ -220,7 +229,7 @@ class MotionLib:
                 hs.append(sole_height(bp[:, feet], bR[:, feet], ends, radius))
         self.ref_sole_height = torch.cat(hs).clamp(min=0.0)
         off = self.ref_contact < 0.5  # (num_frames, len(feet))
-        if math.isinf(max_off_floor_frames):
+        if math.isinf(max_off_floor_frames) and not min_reference_peak > 0:
             self.ref_sole_gate = off.float()
             return self._lower_sole_target(target_offset)
         first =torch.zeros(self.num_frames, dtype=torch.bool, device=off.device)
@@ -229,11 +238,46 @@ class MotionLib:
         starts = off & ~(prev & ~first.unsqueeze(1))  # the first off frame of each run, per foot
         run = torch.cumsum(starts.long(), 0)  # run index per frame and foot (runs of a foot are numbered 1, 2, ...)
         gate = torch.zeros_like(off)
+        under_peak, runs_under_peak = 0, {}
         for i in range(off.shape[1]):
             length = torch.bincount(run[off[:, i], i], minlength=int(run[:, i].max()) + 1)  # frames per run
             gate[:, i] = off[:, i] & (length[run[:, i]] <= max_off_floor_frames)
+            if min_reference_peak > 0:  # difference from the release code (--sole_height_min_reference_peak)
+                h = self.ref_sole_height[:, i]
+                peak = torch.zeros(len(length), dtype=h.dtype, device=h.device)  # the reference's highest sole per run
+                peak = peak.scatter_reduce(0, run[off[:, i], i], h[off[:, i]], "amax", include_self=False)
+                kept = gate[:, i] & (peak[run[:, i]] >= min_reference_peak)
+                lost = gate[:, i] & ~kept  # rows the peak leaves unpaid that the term would pay without it
+                if target_offset > 0:  # _lower_sole_target leaves out the rows at or below the offset in any case
+                    lost &= h > target_offset
+                under_peak += int(lost.sum())
+                self._add_runs(runs_under_peak, run[:, i], off[:, i], lost, peak, i)
+                gate[:, i] = kept
+        if min_reference_peak > 0:
+            self.ref_sole_rows_under_peak = under_peak
+            self.ref_sole_runs_under_peak = [(*key, *value) for key, value in sorted(runs_under_peak.items())]
         self.ref_sole_gate = gate.float()
         self._lower_sole_target(target_offset)
+
+    def _add_runs(self, runs: dict, run: torch.Tensor, off: torch.Tensor, rows: torch.Tensor, peak: torch.Tensor,
+                  foot: int) -> None:  # fmt: skip
+        """Difference from the release code (train.py --sole_height_min_reference_peak): adds to ``runs``, keyed by
+        (clip name, foot, first row, last row), the runs of one foot (``run``: the run index per frame, as
+        set_ref_sole_height numbers them; ``off``: its off-the-floor frames) that hold a frame of ``rows``, with the
+        run's ``peak`` and the number of list lines whose clip holds it. A run's first and last rows count from its
+        clip's first frame, and a run never crosses a clip's first frame."""
+        ids = torch.unique(run[rows])
+        if len(ids) == 0:
+            return
+        frames = torch.arange(self.num_frames, device=run.device)
+        first = torch.full_like(peak, self.num_frames, dtype=torch.long)
+        first = first.scatter_reduce(0, run[off], frames[off], "amin", include_self=True)[ids]
+        last = torch.full_like(peak, -1, dtype=torch.long).scatter_reduce(0, run[off], frames[off], "amax")[ids]
+        clip = self.clip_id.to(run.device)[first]
+        start = self.clip_start.to(run.device)[clip]
+        for c, a, b, p in zip(clip.tolist(), (first - start).tolist(), (last - start).tolist(), peak[ids].tolist()):
+            key = (self.names[c], foot, a, b)
+            runs[key] = (runs[key][0], runs[key][1] + 1) if key in runs else (p, 1)
 
     def _lower_sole_target(self, target_offset: float) -> None:
         """Difference from the release code (train.py --sole_height_target_offset; the release has no such method):

@@ -172,7 +172,8 @@ class MDP:
         the term above), h_ref is lowered to h_ref - d and rows with h_ref <= d are not paid: min(h, h_ref - d, U) / U
         (MotionLib.ref_sole_target, ref_sole_gate). Like the contact term it is added in imagination only (train.py), so
         the simulator's evaluation reward stays the release's. With ``terms``, its unweighted pay is returned as
-        "sole_pay"."""
+        "sole_pay". With train.py's --sole_height_min_reference_peak > 0, ``ref_sole_gate`` also leaves out each
+        off-the-floor run in which the reference's sole stays below that height (MotionLib.set_ref_sole_height)."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
