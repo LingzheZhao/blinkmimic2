@@ -221,8 +221,8 @@ mean of the reduction is 0.00175 m minus the mean of g.
   concerned only the study's factual record, which is not part of this repository: a time given in it, which was
   corrected, and the names of program keys quoted in it, which were kept with the term for each. The third pointed to
   the code with which the rollouts were made: the table of code revisions of the rollouts behind every reading used
-  (Results) was added after it, and it gives rise to the limit stated under "What the study does not show" as found
-  after the results were known.
+  (Results) was added after it. The revisions table of the [MoE-actor page](../moe_actor/README.md#results) already
+  gives the revision of the rollouts of its trainings.
 
 ## Commands, in order
 
@@ -278,10 +278,11 @@ $BONES_LIB`.
 - **Two revisions.** The trainings of tracking-only and of single-network recovery at seeds 0 and 1 ran from revision
   8ad67d9d324c, the others (this study's five, tracking-only and single-network recovery at seeds 2 to 4, and
   single-network recovery with a wider decoder) from 806f97fbea35. The rollouts of tracking-only and of
-  single-network recovery at seeds 0 and 1 were made with that revision's code (found after the results were known): the
-  rollout tool's two files, `tools/rollouts.py` and `tools/evaluate.py`, are identical in both revisions' code, but the
-  trainer modules that the tool imports are not (`env.py` and `networks.py`; Results). Whether this changes a reading
-  was not tested. The sensitivity reading uses rollouts made with the code of five revisions in all.
+  single-network recovery at seeds 0 and 1 were made with that revision's code: the rollout tool's two files,
+  `tools/rollouts.py` and `tools/evaluate.py`, are identical in both revisions' code, but the trainer modules that the
+  tool imports are not (`env.py` and `networks.py`; Results). The revisions table of the MoE-actor page describes the
+  differences as other names in the code of the MoE actor and says that no cited value depends on them; this study did
+  not test that. The sensitivity reading uses rollouts made with the code of five revisions in all.
 - **One length and one wider decoder.** 7,000 iterations; one set of widths.
 - **No tracking-only counterpart of the MoE conditions.** MoE recovery with full-width experts (the MoE-actor study)
   has no tracking-only training with the same actor, so its tracking cost is not read against one.
@@ -318,8 +319,11 @@ that `tools/rollouts.py` imports are `dr.py`, `env.py`, `kinematics.py`, `mdp.py
 tracking-only and single-network recovery at seeds 2 to 4 and its single-network recovery with a wider decoder, were
 made with the code of 806f97fbea35; those of tracking-only and of single-network recovery at seeds 0 and 1 with the code
 of 8ad67d9d324c. The sensitivity reading adds rollouts made with the code of 2c6bdaba13dc, 33125c24b8e6 (the pair
-study's trainings) and e692ba9baac8 (the world-model study's trainings). Whether any of these differences changes a
-reading was not tested.
+study's trainings) and e692ba9baac8 (the world-model study's trainings). The revisions table of the MoE-actor page
+describes the differences of 8ad67d9d324c, f29424a6666c and e692ba9baac8, from a diff restricted to the code that the
+commands execute, as differences on which no cited value depends or that do not change behaviour, and the
+observation-normalizer page says that without its option the trainer runs the statements it ran before. This study did
+not test whether any of these differences changes a reading.
 
 The five trainings, their rollouts and their readings ran: each training exited with code 0 at iteration 7,000, every
 floating tensor of its last checkpoint and every logged value is finite, and the last logged row counts no non-finite
