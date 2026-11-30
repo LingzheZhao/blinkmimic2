@@ -266,10 +266,10 @@ the policy's loss by regime, and further seeds.
   trainings, and its card drew about 115 W where theirs drew about 345 W. Two runs of 200 iterations at seed 0 were then
   made together, one without the option and one with it, read for seconds per iteration only: 0.122 s without the
   option, on the card of the check run, and 0.125 s with it, on another card of the same host machine, both cards
-  drawing about 325 W. The power draws and the cards of these three runs were noted in the declaration when the runs
-  were read; the runs' own files do not record them. The option is therefore not the cause of the check run's 0.72 s per
-  iteration; what slowed the check run is not established. The three speeds are the difference of the logged wall-clock
-  time between the rows of iterations 100 and 200 of each run's training log, divided by 100. Nothing else was read from
+  drawing about 325 W. Which card each of these three runs was on was noted in the declaration when the runs were read;
+  the runs' own files do not record it. The option is therefore not the cause of the check run's 0.72 s per iteration;
+  what slowed the check run is not established. The three speeds are the difference of the logged wall-clock time
+  between the rows of iterations 100 and 200 of each run's training log, divided by 100. Nothing else was read from
   these runs and none was rolled out.
 - **How the ten trainings started.** They were submitted one after another in the declared order, with queueing
   allowed, and each started when a card was free. Each training's device was read once while it ran, for one training
@@ -339,9 +339,9 @@ repository separate from this one. After the first line, `...` stands for the co
 ## What the study does not show
 
 - **One host machine, separate devices.** All ten trainings ran on one host machine and one kind of card (RTX 4090,
-  49,140 MiB, 450 W power limit), but the two conditions never shared a device of that host: single-network recovery
-  ran on devices 0, 5 and 6, single-network recovery with tracking-regime statistics on devices 1, 2 and 4 (Table 1).
-  Each training's device was read once while it ran, for one training about 20 minutes after it started.
+  49,140 MiB, 450 W power limit), but the two conditions never shared a device of that host: the five trainings of
+  single-network recovery ran on three of its devices and the five with tracking-regime statistics on three others. Each
+  training's device was read once while it ran, for one training about 20 minutes after it started.
 - **Few trainings.** One training per condition and seed, five seeds. This study's single-network recovery trainings,
   repeats with identical arguments of the MoE-actor study's trainings (which at seeds 0 and 1 ran at revision
   8ad67d9d324c), differ from them by -0.00217 to +0.00215 m at one seed.
@@ -379,24 +379,24 @@ ended with return code 0. The rollouts ran on RTX 3090 cards with 24,576 MiB at 
 scene used as it is. The stored arguments of the two trainings of a seed differ only in `obs_norm_tracking_regime`, and
 those of one condition differ between seeds only in the seed and the output folder.
 
-Table 1 gives each training's device on the one host machine (RTX 4090, 49,140 MiB, 450 W power limit), its seconds per
-iteration and its card memory peak. Seconds per iteration are given two ways: the difference of the file times of the
+Table 1 gives each training's seconds per iteration and card memory peak; all ten ran on RTX 4090 cards (49,140 MiB, 450
+W power limit) of one host machine. Seconds per iteration are given two ways: the difference of the file times of the
 checkpoints at 7,000 and 500 iterations divided by 6,500, and the trainer's logged wall-clock time between the last two
 logged rows divided by their 100 iterations. No rule reads them, and with the two conditions on different devices they
 are not read as a cost of the option.
 
-| Condition | Seed | Exit code | Last iteration | Finite | Device | Seconds per iteration, checkpoints 500 to 7,000 | Seconds per iteration, last two logged rows | Card memory peak (MiB) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| single-network recovery | 0 | 0 | 7000 | yes | 6 | 0.12238 | 0.12218 | 12668 |
-| single-network recovery with tracking-regime statistics | 0 | 0 | 7000 | yes | 1 | 0.12465 | 0.12420 | 12670 |
-| single-network recovery | 1 | 0 | 7000 | yes | 0 | 0.12220 | 0.12222 | 18546 |
-| single-network recovery with tracking-regime statistics | 1 | 0 | 7000 | yes | 2 | 0.12642 | 0.12618 | 12670 |
-| single-network recovery | 2 | 0 | 7000 | yes | 6 | 0.12230 | 0.12215 | 23266 |
-| single-network recovery with tracking-regime statistics | 2 | 0 | 7000 | yes | 1 | 0.12460 | 0.12424 | 24854 |
-| single-network recovery | 3 | 0 | 7000 | yes | 5 | 0.12239 | 0.12211 | 12670 |
-| single-network recovery with tracking-regime statistics | 3 | 0 | 7000 | yes | 2 | 0.12640 | 0.12611 | 12670 |
-| single-network recovery | 4 | 0 | 7000 | yes | 0 | 0.12218 | 0.12193 | 12670 |
-| single-network recovery with tracking-regime statistics | 4 | 0 | 7000 | yes | 4 | 0.12376 | 0.12380 | 15822 |
+| Condition | Seed | Exit code | Last iteration | Finite | Seconds per iteration, checkpoints 500 to 7,000 | Seconds per iteration, last two logged rows | Card memory peak (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| single-network recovery | 0 | 0 | 7000 | yes | 0.12238 | 0.12218 | 12668 |
+| single-network recovery with tracking-regime statistics | 0 | 0 | 7000 | yes | 0.12465 | 0.12420 | 12670 |
+| single-network recovery | 1 | 0 | 7000 | yes | 0.12220 | 0.12222 | 18546 |
+| single-network recovery with tracking-regime statistics | 1 | 0 | 7000 | yes | 0.12642 | 0.12618 | 12670 |
+| single-network recovery | 2 | 0 | 7000 | yes | 0.12230 | 0.12215 | 23266 |
+| single-network recovery with tracking-regime statistics | 2 | 0 | 7000 | yes | 0.12460 | 0.12424 | 24854 |
+| single-network recovery | 3 | 0 | 7000 | yes | 0.12239 | 0.12211 | 12670 |
+| single-network recovery with tracking-regime statistics | 3 | 0 | 7000 | yes | 0.12640 | 0.12611 | 12670 |
+| single-network recovery | 4 | 0 | 7000 | yes | 0.12218 | 0.12193 | 12670 |
+| single-network recovery with tracking-regime statistics | 4 | 0 | 7000 | yes | 0.12376 | 0.12380 | 15822 |
 
 **Check that the option takes effect.** Table 2 gives, per training, whether the option is in the stored arguments,
 the count of observations in the trained policy's statistics at iteration 7,000, the collected controls, the quotient,
@@ -645,7 +645,7 @@ The tracking error rule reads "do not change it", the getting-up rule "keeps get
 **What the results do not show.**
 
 - **Cause.** The option changes the statistics of the policy's observation normalizer and nothing else, and the two
-  conditions ran on different devices of one host machine (Table 1). The tracking error did not change by the declared
+  conditions ran on different devices of one host machine. The tracking error did not change by the declared
   rule; the study does not say why the change of scale of the root orientation relative to the reference did not
   change it by that rule.
 - **The gravity direction.** Its relative standard deviation with the option is below 1; no cause is established, and
