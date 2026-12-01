@@ -202,6 +202,22 @@ def roll_out(env, policy, goal_frames: int, mdp: MDP, trials: dict, controls: in
     return {k: cast(v).cpu().numpy() for k, v in out.items()}
 
 
+class WithoutReward:
+    """``mdp`` (MDP) for the simulator of roll_out: its reward is zeros and its reward terms are none; everything else
+    is ``mdp``'s. TrackingSim.step labels each control with the training reward (two forward kinematics, the bodies'
+    and the reference's), which only its episode returns use and roll_out does not record."""
+
+    def __init__(self, mdp: MDP):
+        self.mdp = mdp
+
+    def __getattr__(self, name):
+        return getattr(self.mdp, name)
+
+    def reward(self, S, f, a, a_prev, terms: bool = False, **kwargs):
+        r = torch.zeros(a.shape[0], device=a.device)
+        return (r, {}) if terms else r
+
+
 class Simulator:
     """The evaluation-mode TrackingSim of roll_out, with MuJoCo Warp's report of each control: the contacts (from
     contact.worldid over the stored contacts) and constraint rows (nefc, at most njmax) each world used in the
@@ -331,7 +347,8 @@ def main():
     pi.load_state_dict(ck["pi"])
     pi.eval()
     networks.AMP_DTYPE = torch.bfloat16 if a_["amp"] == "bf16" else None
-    env = TrackingSim(make_sim(robot), len(trials["command_row"]), robot, motion, mdp, dev, eval_mode=True)
+    # the simulator without the training reward, which it would compute for every control and roll_out does not record
+    env = TrackingSim(make_sim(robot), len(trials["command_row"]), robot, motion, WithoutReward(mdp), dev, eval_mode=True)
     bodies = list(robot.tracked_bodies)
     description = {
         "run_dir": os.path.abspath(args.run_dir), "checkpoint": os.path.abspath(ckpt), "iteration": ck["iteration"],

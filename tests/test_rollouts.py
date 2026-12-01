@@ -358,6 +358,22 @@ class TestRollOut(unittest.TestCase):
         self.assertEqual(env.captures, [])
 
 
+class TestWithoutReward(unittest.TestCase):
+    def test_only_the_reward_is_left_out(self):
+        rows = torch.tensor([1, LOW + 1, LYING + 2])
+        S = tuple(x.clone() for x in MOTION.ref_state(rows))
+        a, xi = torch.full((3, J), 0.1), torch.zeros(3, MDP_.xi_dim)
+        mdp = rollouts.WithoutReward(MDP_)
+        r, terms = mdp.reward(S, rows, a, torch.zeros_like(a), terms=True)
+        self.assertEqual((r.tolist(), terms), ([0.0, 0.0, 0.0], {}))
+        self.assertEqual(mdp.reward(S, rows, a, a).tolist(), [0.0, 0.0, 0.0])
+        self.assertTrue(bool((MDP_.reward(S, rows, a, torch.zeros_like(a)) != 0).all()))
+        torch.testing.assert_close(mdp.obs(S, a, xi, rows), MDP_.obs(S, a, xi, rows), rtol=0, atol=0)
+        self.assertEqual(mdp.termination(S, rows).tolist(), MDP_.termination(S, rows).tolist())
+        for k in ("obs_dim", "xi_dim", "cfg", "kin", "motion", "default_q"):
+            self.assertIs(getattr(mdp, k), getattr(MDP_, k), k)
+
+
 class TestCommandLine(unittest.TestCase):
     def call(self, *extra):
         cmd = [sys.executable, os.path.join(TOOLS, "rollouts.py"), "--run_dir", "run", "--ckpt", "1", "--scene", "s.json",

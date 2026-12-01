@@ -50,6 +50,10 @@ The simulator is `TrackingSim(make_sim(robot), T, robot, motion, mdp, "cuda:0", 
   capsules have priority 1), else the larger of the two, so every robot-floor contact has a sliding friction of 1. The
   observation has no noise and no delay, and the release's random pushes are off.
 - `reset_noise` is off: a trial's body is placed exactly at its row's reference state plus the scene's offsets.
+- `mdp` is the run's MDP wrapped in `rollouts.WithoutReward`, whose reward is zeros: `TrackingSim.step` computes the
+  training reward of every control (two forward kinematics among other terms) only for its episode returns, which the
+  tool does not record. The observation, the termination and everything else are the run's MDP's. This holds with
+  `--eager` too.
 
 The policy is loaded as `tools/evaluate.py` loads it: the averaged (EMA) weights `pi` of the checkpoint, its MLP
 matrix products in bf16 autocast when the run trained with `--amp bf16`, TF32 matrix products elsewhere. As in
@@ -229,6 +233,8 @@ every world of the batch when the pooled contact array overflows.
   before, at and after the first replayed control, ended trials placed again and a non-finite state in a replayed
   control, under both terminations; the two parts are captured once, at control 3, and not at all in a run of three
   controls;
+- `rollouts.WithoutReward`: its reward is zeros and its reward terms none, while the observation and the termination
+  equal the MDP's and its other attributes are the MDP's own;
 - the command line's refusals of an existing output directory and of zero controls, and its options;
 - `train.py --motion_dir`: refused with a non-empty `--bones_list`; the library `tools/evaluate.py` builds from such
   a run's `args.json` is the folder's clips; a folder without motion files is refused.
