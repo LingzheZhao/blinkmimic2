@@ -24,6 +24,7 @@ python tools/rollouts.py --run_dir logs/run_s1 --ckpt 6500 --scene scene.json --
 | `--controls` | controls per trial, at least 1 |
 | `--out` | output directory; it must not exist |
 | `--eager` | run every control eagerly instead of replaying it from CUDA graphs ([below](#how-a-control-runs)); slower; the record differs from a replayed one as two runs differ |
+| `--uncompressed` | write `rollouts.npz` with `np.savez` instead of `np.savez_compressed`: the same arrays, a larger file written faster |
 
 ## Requirements and refusals
 
@@ -170,7 +171,8 @@ an ended trial, which is not recorded. A replayed run differs from an eager run 
   history and autocast, TF32, the elementwise rotation products, the control period, the termination thresholds, the half-widths of the uniforms and the
   versions of torch, warp-lang, mujoco-warp and mjlab.
 
-`rollouts.npz` holds, per control and trial (`[C, T, ...]` with `C` controls, `T` trials and `B` tracked bodies;
+`rollouts.npz`, written after the rollouts with `np.savez_compressed` (with `--uncompressed`, `np.savez`; `np.load`
+reads both alike), holds, per control and trial (`[C, T, ...]` with `C` controls, `T` trials and `B` tracked bodies;
 after a trial's end NaN, -1 or false):
 
 | Field | Shape, type | Meaning |

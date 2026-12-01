@@ -320,6 +320,8 @@ def main():
     parser.add_argument("--out", required=True, help="output directory; it must not exist")
     parser.add_argument("--eager", action="store_true",
                         help="run every control eagerly instead of replaying it from CUDA graphs (slower)")
+    parser.add_argument("--uncompressed", action="store_true",
+                        help="write rollouts.npz without compression (np.savez): faster to write, larger, the same arrays")
     args = parser.parse_args()
     if args.controls < 1:
         parser.error("--controls must be at least 1")
@@ -372,7 +374,7 @@ def main():
     json.dump(description, open(os.path.join(args.out, "description.json"), "w"), indent=1)
     sim = Simulator(env, graphs=not args.eager)
     rec = roll_out(sim, pi, a_["goal_frames"], mdp, trials, args.controls, args.termination == "recipe")
-    np.savez_compressed(os.path.join(args.out, "rollouts.npz"), **rec)
+    (np.savez if args.uncompressed else np.savez_compressed)(os.path.join(args.out, "rollouts.npz"), **rec)
     print(f"{len(rec['command_row'])} trials x {args.controls} controls: {int(rec['done'].sum())} ended; wrote {args.out}")
 
 

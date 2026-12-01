@@ -397,6 +397,7 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("--termination", r.stdout)
         self.assertIn("--eager", r.stdout)
+        self.assertIn("--uncompressed", r.stdout)
 
 
 if __name__ == "__main__":
