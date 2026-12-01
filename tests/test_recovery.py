@@ -500,7 +500,7 @@ def reset_stand_in(N, with_recovery, frames):
         scene=SimpleNamespace(reset=nothing, env_origins=z(N, 3)), robot=Recorder(),
         randomizer=SimpleNamespace(reset=nothing), xi=None, f=z(N, dtype=torch.long), ep_step=z(N, dtype=torch.long),
         a_prev=z(N, J), start_bin=z(N, dtype=torch.long), ep_disc_ret=z(N), ep_ret=z(N), obs_fresh=z(N, dtype=torch.bool),
-        sample_frames=lambda n: (frames, MOTION.frame_bin[frames]))  # fmt: skip
+        sample_frames=lambda n: (frames, MOTION.frame_bin[frames]), push_enabled=False)  # fmt: skip
     if with_recovery:
         env.regime, env.recovery_episode = zero_regime(N), z(N, dtype=torch.bool)
     return env
