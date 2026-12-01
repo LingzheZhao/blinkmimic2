@@ -85,6 +85,18 @@ def make_sim(robot: RobotSpec) -> SimulationCfg:
     )
 
 
+_HALF_WIDTHS = {}
+
+
+def _half_widths(h, device) -> torch.Tensor:
+    """The half-widths ``h`` as a tensor on ``device``, made once: a placement captured in a CUDA graph
+    (tools/rollouts.py) copies nothing from the host."""
+    key = (tuple(h), str(device))
+    if key not in _HALF_WIDTHS:
+        _HALF_WIDTHS[key] = torch.tensor(h, device=device)
+    return _HALF_WIDTHS[key]
+
+
 def placed_state(ref, c: DomainRandCfg, noise: bool, uniforms: dict | None = None):
     """The state a reset writes before the joint clamp: the reference state ``ref`` (MotionLib.ref_state of the placed
     rows) plus the reset offsets of ``c``. With ``uniforms`` (``position`` [n, 3], ``rotation`` [n, 3], ``velocity``
@@ -97,7 +109,7 @@ def placed_state(ref, c: DomainRandCfg, noise: bool, uniforms: dict | None = Non
     if uniforms is not None:
         if c.reset_joint_vel > 0:
             raise ValueError("unit uniforms hold no joint velocities, but reset_joint_vel > 0")
-        half = lambda h: torch.tensor(h, device=p.device)  # noqa: E731
+        half = lambda h: _half_widths(h, p.device)  # noqa: E731
         dR = so3_exp(uniforms["rotation"] * half(c.reset_rot))
         # elementwise product: zero uniforms leave R exact whatever the matmul precision (TF32)
         return (p + uniforms["position"] * half(c.reset_pos), (dR.unsqueeze(-1) * R.unsqueeze(-3)).sum(-2),
