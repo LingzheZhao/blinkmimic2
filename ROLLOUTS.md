@@ -23,6 +23,8 @@ python tools/rollouts.py --run_dir logs/run_s1 --ckpt 6500 --scene scene.json --
 | `--termination` | `recipe` (the training recipe's termination) or `nonfinite` (only a non-finite state), below |
 | `--controls` | controls per trial, at least 1 |
 | `--out` | output directory; it must not exist |
+| `--eager` | run every control eagerly instead of replaying it from CUDA graphs ([below](#how-a-control-runs)); slower; the record differs from a replayed one as two runs differ |
+| `--uncompressed` | write `rollouts.npz` with `np.savez` instead of `np.savez_compressed`: the same arrays, a larger file written faster |
 
 ## Requirements and refusals
 
@@ -49,6 +51,10 @@ The simulator is `TrackingSim(make_sim(robot), T, robot, motion, mdp, "cuda:0", 
   capsules have priority 1), else the larger of the two, so every robot-floor contact has a sliding friction of 1. The
   observation has no noise and no delay, and the release's random pushes are off.
 - `reset_noise` is off: a trial's body is placed exactly at its row's reference state plus the scene's offsets.
+- `mdp` is the run's MDP wrapped in `rollouts.WithoutReward`, whose reward is zeros: `TrackingSim.step` computes the
+  training reward of every control (two forward kinematics among other terms) only for its episode returns, which the
+  tool does not record. The observation, the termination and everything else are the run's MDP's. This holds with
+  `--eager` too.
 
 The policy is loaded as `tools/evaluate.py` loads it: the averaged (EMA) weights `pi` of the checkpoint, its MLP
 matrix products in bf16 autocast when the run trained with `--amp bf16`, TF32 matrix products elsewhere. As in
@@ -106,8 +112,30 @@ with `nonfinite`. Neither a clip's end nor the training episode limit ends a tri
 A trial that has ended is placed again at its start before every later control and acts with zero actions, so the
 batch keeps stepping it with a finite state; its results are not recorded and a later push is not applied. The
 control that ends a trial is recorded (`available` unless its state is not finite). Placing again runs
-`TrackingSim.reset` on the ended worlds at every later control, a cost that grows with the number of ended trials and
-the controls left.
+`TrackingSim.reset` on the ended worlds at every later control, from the fourth control on replayed from a CUDA graph
+unless with `--eager` (below).
+
+## How a control runs
+
+A control has two parts, on tensors kept at fixed addresses and written in place: the action (the observation, the
+history, the goal, the policy's action and the mask of the pushes due) and the step (`TrackingSim.step`, MuJoCo Warp's
+counts and overflow bits, the record's values written into `[C, T, ...]` buffers on the GPU at a control counter on the
+GPU, the ended trials and the command rows). A push due at the control runs between the two parts and the placing of
+ended trials after them, both with host-side ids. Per control the host reads only whether a trial has ended (and, at a
+push's control, which trials it pushes); the record is copied to the host once, after the last control.
+
+The first three controls run eagerly. Then `rollouts.Simulator.capture` captures each part once as a CUDA graph, as
+`train.py` captures its collection step: mjlab's writes through `TorchArray` on a stream of their own and its replay of
+MuJoCo Warp's own graph of a physics step are switched off during the capture, so that both are captured on its stream
+with the rest. Every later control replays the two graphs: the kernels captured from the eager code on the same tensors.
+The placing of the ended trials is captured too, after the first three controls: once for the set of trials that have
+ended, and anew when one more ends, the graph of the last set then released. A graph reads the tensors it was captured
+on at their addresses, so `roll_out` keeps each captured part, and the tensors it holds, as long as it replays the
+part's graph. `env.placed_state` keeps the half-widths of the reset offsets on the GPU, made once, since a capture
+refuses a copy from the host.
+
+`--eager` runs every control eagerly, and so does a robot whose sensing has a state (none of the shipped robots has
+one), since its observation reads the host.
 
 ## Repeatability
 
@@ -116,6 +144,14 @@ drift apart from the first control: MuJoCo Warp fills its shared contact array i
 simulated states differ in their last bits, and the policy's bf16 inference turns such a difference into an action
 step of 1/256 within a few controls. A trial placed at the same row as another is therefore a reference with the
 same start and command, not an identical copy; compare counts and averages over trials, not single trials.
+
+Nor are whole runs repeatable: two runs of one scene on one card first differ in the state of control 0 or 1, in its
+last bits, and with `recipe` the trials that end and the controls at which they end can differ. The start arrays are
+bitwise equal, and so are the command arrays while a trial runs in both runs. In one process, from one restored state, a
+replayed action equals the eager action bitwise; a replayed step differs from an eager step as two eager steps from that
+state differ (the simulator's contact order and the state's last bits are not repeatable); and the replayed placing of
+ended trials equals the eager placing except, for some sets of ended trials, in the last bit of one velocity element of
+an ended trial, which is not recorded. A replayed run differs from an eager run as two eager runs differ.
 
 ## Record
 
@@ -135,7 +171,8 @@ same start and command, not an identical copy; compare counts and averages over 
   history and autocast, TF32, the elementwise rotation products, the control period, the termination thresholds, the half-widths of the uniforms and the
   versions of torch, warp-lang, mujoco-warp and mjlab.
 
-`rollouts.npz` holds, per control and trial (`[C, T, ...]` with `C` controls, `T` trials and `B` tracked bodies;
+`rollouts.npz`, written after the rollouts with `np.savez_compressed` (with `--uncompressed`, `np.savez`; `np.load`
+reads both alike), holds, per control and trial (`[C, T, ...]` with `C` controls, `T` trials and `B` tracked bodies;
 after a trial's end NaN, -1 or false):
 
 | Field | Shape, type | Meaning |
@@ -190,11 +227,22 @@ every world of the batch when the pooled contact array overflows.
   state ends a trial under both terminations, the trial is placed again and its later records are unavailable; an
   ended trial leaves the other trials' records equal to a batch without it; a push changes only its trial's planar
   root velocity, from its control on, and is not applied after the trial's end;
-- the command line's refusals of an existing output directory and of zero controls;
+- the replayed placing of ended trials, in the run of the next item: captured after control 3 and anew when one more
+  trial ends, the last one then let go;
+- the replayed controls: with a stand-in that has `capture` (its replay holds the part only weakly, as a graph holds
+  only addresses, fails if the part was collected, runs it and checks that it rebinds nothing it reads), every
+  captured part is kept while its replay is used and the record equals the eager record field by field, with pushes
+  before, at and after the first replayed control, ended trials placed again and a non-finite state in a replayed
+  control, under both terminations; the two parts are captured once, at control 3, and not at all in a run of three
+  controls;
+- `rollouts.WithoutReward`: its reward is zeros and its reward terms none, while the observation and the termination
+  equal the MDP's and its other attributes are the MDP's own;
+- the command line's refusals of an existing output directory and of zero controls, and its options;
 - `train.py --motion_dir`: refused with a non-empty `--bones_list`; the library `tools/evaluate.py` builds from such
   a run's `args.json` is the folder's clips; a folder without motion files is refused.
 
 They leave out what needs the simulator and a GPU: `rollouts.Simulator` (the placement through `TrackingSim.reset`,
-pushes written to the simulator, the command row held through `TrackingSim.step`, and the reading of MuJoCo Warp's
-counts and overflow bits), `main` (loading the run, the checkpoint and the library, the rounding of the products
-under TF32, and the files written) and `train.py` passing `--motion_dir` to the library (it trains once parsed).
+pushes written to the simulator, the command row held through `TrackingSim.step`, the reading of MuJoCo Warp's
+counts and overflow bits, and the CUDA graphs of `capture`), `main` (loading the run, the checkpoint and the library,
+the rounding of the products under TF32, and the files written) and `train.py` passing `--motion_dir` to the library
+(it trains once parsed).

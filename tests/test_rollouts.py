@@ -2,11 +2,13 @@
 synthetic library of synthetic.py, the release's MDP and kinematics)."""
 
 import copy
+import gc
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 
 import numpy as np
 import torch
@@ -108,6 +110,35 @@ class SetAfterStep(StandIn):
         self.S[0][:, 2] = MOTION.root_p[after][:, 2] - self.below
         self.S[1][:] = torch.stack((one, zero, zero, zero, c, -s, zero, s, c), -1).view(-1, 3, 3)
         return self.state(), report
+
+
+class Capturing(StandIn):
+    """StandIn with capture(fn) as rollouts.Simulator has it. Like a CUDA graph, which holds the addresses of the
+    tensors it reads and not the tensors, the replay holds ``fn`` only by a weak reference: it fails if ``fn`` has been
+    collected, runs ``fn`` itself (a graph would rerun its kernels on the same tensors) and checks that ``fn`` rebinds
+    nothing it reads (the objects of its closure and the tensors of the dicts among them stay the same objects).
+    ``captures`` lists each capture's function, control and the captured functions not yet collected then."""
+
+    def __init__(self, T: int, nonfinite_at: dict | None = None):
+        super().__init__(T, nonfinite_at)
+        self.captures, self.refs = [], []
+
+    def capture(self, fn):
+        gc.collect()
+        self.captures.append((fn.__name__, self.control, [r().__name__ for r in self.refs if r() is not None]))
+        held = lambda f: [id(x) for v in (cell.cell_contents for cell in f.__closure__)  # noqa: E731
+                          for x in ([v, *v.values()] if isinstance(v, dict) else [v])]  # fmt: skip
+        ref, name, before = weakref.ref(fn), fn.__name__, held(fn)
+        self.refs.append(ref)
+
+        def replay():
+            gc.collect()
+            f = ref()
+            assert f is not None, f"{name} was collected while its replay is used"
+            f()
+            assert held(f) == before, f"{name} rebinds what it reads"
+
+        return replay
 
 
 def run(trials, controls, recipe=False, nonfinite_at=None, policy=None, env=None):
@@ -301,6 +332,47 @@ class TestRollOut(unittest.TestCase):
         self.assertTrue(rec["done"][0, 0])
         self.assertFalse(rec["push_applied"].any())
 
+    def test_replayed_controls_give_the_record_of_eager_ones(self):
+        # pushes before, at and after the first replayed control, a lying start that ends at once (placed again at every
+        # later control, its push not applied), a non-finite state in a replayed control, ends under recipe
+        W = rollouts.WARMUP
+        scene = [trial(1, uniforms=uniforms(7), push={"control": W - 1, "velocity_xy": [0.3, -0.2]}),
+                 trial(2, push={"control": W, "velocity_xy": [-0.4, 0.1]}),
+                 trial(WALK, push={"control": W + 2, "velocity_xy": [0.2, 0.2]}),
+                 trial(1, LYING, push={"control": W + 1, "velocity_xy": [1.0, 0.0]}), trial(3, LOW + 1), trial(0)]  # fmt: skip
+        policy = Policy(MDP_.obs_dim, MOTION.goal_dim(4), J, hist=3, enc_hidden=(16,), dec_hidden=(16,)).eval()
+        for recipe in (False, True):
+            eager, plain = run(scene, W + 6, recipe, {5: W + 2}, policy)
+            replayed, env = run(scene, W + 6, recipe, {5: W + 2}, policy, Capturing(len(scene), {5: W + 2}))
+            # the placing of the ended trials: captured after the first WARMUP controls, anew when one more trial ends,
+            # the last one let go then; every captured function kept while its replay is used (Capturing fails if not)
+            parts = ["act", "step"]
+            placings = [*([("place_ended", W + 1, parts)] if recipe else []), ("place_ended", W + 3, parts)]
+            self.assertEqual(env.captures, [("act", W, []), ("step", W, ["act"]), *placings])
+            self.assertEqual(env.placed, plain.placed)
+            self.assertEqual(set(replayed), set(eager))
+            for k in eager:
+                np.testing.assert_array_equal(replayed[k], eager[k], err_msg=k)
+            self.assertTrue(replayed["push_applied"][W:, 1:3].any() and replayed["done"][W + 2, 5])
+        _, env = run([trial(1), trial(2)], W, env=Capturing(2))
+        self.assertEqual(env.captures, [])
+
+
+class TestWithoutReward(unittest.TestCase):
+    def test_only_the_reward_is_left_out(self):
+        rows = torch.tensor([1, LOW + 1, LYING + 2])
+        S = tuple(x.clone() for x in MOTION.ref_state(rows))
+        a, xi = torch.full((3, J), 0.1), torch.zeros(3, MDP_.xi_dim)
+        mdp = rollouts.WithoutReward(MDP_)
+        r, terms = mdp.reward(S, rows, a, torch.zeros_like(a), terms=True)
+        self.assertEqual((r.tolist(), terms), ([0.0, 0.0, 0.0], {}))
+        self.assertEqual(mdp.reward(S, rows, a, a).tolist(), [0.0, 0.0, 0.0])
+        self.assertTrue(bool((MDP_.reward(S, rows, a, torch.zeros_like(a)) != 0).all()))
+        torch.testing.assert_close(mdp.obs(S, a, xi, rows), MDP_.obs(S, a, xi, rows), rtol=0, atol=0)
+        self.assertEqual(mdp.termination(S, rows).tolist(), MDP_.termination(S, rows).tolist())
+        for k in ("obs_dim", "xi_dim", "cfg", "kin", "motion", "default_q"):
+            self.assertIs(getattr(mdp, k), getattr(MDP_, k), k)
+
 
 class TestCommandLine(unittest.TestCase):
     def call(self, *extra):
@@ -324,6 +396,8 @@ class TestCommandLine(unittest.TestCase):
         r = subprocess.run([sys.executable, os.path.join(TOOLS, "rollouts.py"), "--help"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
         self.assertIn("--termination", r.stdout)
+        self.assertIn("--eager", r.stdout)
+        self.assertIn("--uncompressed", r.stdout)
 
 
 if __name__ == "__main__":
