@@ -26,7 +26,7 @@ from test_placement import Recorder  # noqa: E402
 import blinkmimic2.env as env_module  # noqa: E402
 from blinkmimic2 import recovery  # noqa: E402
 from blinkmimic2.buffer import ReplayBuffer, fields  # noqa: E402
-from blinkmimic2.env import TrackingSim, placed_state  # noqa: E402
+from blinkmimic2.env import TrackingSim, make_scene_cfg, placed_state  # noqa: E402
 from blinkmimic2.mdp import CONTACT_Z, MAX_STEP_REWARD, inv_dim, invariant_features  # noqa: E402
 from blinkmimic2.motion import CONTROL_DT, CompactMotionLib, MotionLib  # noqa: E402
 from blinkmimic2.rotations import mat_to_6d, mat_to_quat, mm3, mv3, rot_angle_sq, so3_exp, yaw_mat  # noqa: E402
@@ -483,7 +483,7 @@ def step_stand_in(S, S1, f, regime=None):
         default_q=MDP_.default_q, J=J, alpha=torch.ones(J), robot=SimpleNamespace(set_joint_position_target=nothing),
         scene=SimpleNamespace(write_data_to_sim=nothing, update=nothing), sim=SimpleNamespace(step=nothing), mdp=MDP_,
         motion=MOTION, max_episode_steps=500, push_enabled=False, gamma=0.99, ep_disc_ret=torch.zeros(N),
-        ep_ret=torch.zeros(N), recovery=None if regime is None else REC, regime=regime)  # fmt: skip
+        ep_ret=torch.zeros(N), recovery=None if regime is None else REC, regime=regime, after_substep=None)  # fmt: skip
 
 
 def zero_regime(N):
@@ -524,7 +524,8 @@ def masked_stand_in(N, with_recovery, frames):
         det_nominal=False, mdp=MDP_, sim=sim, robot=SimpleNamespace(data=SimpleNamespace(**targets), indexing=indexing),
         scene=SimpleNamespace(env_origins=z(N, 3)), f=torch.full((N,), 41), ep_step=z(N, dtype=torch.long), a_prev=z(N, J),
         aprev_ref=False, start_bin=z(N, dtype=torch.long), ep_disc_ret=z(N), ep_ret=z(N), xi=None,
-        obs_fresh=z(N, dtype=torch.bool), recovery=REC if with_recovery else None)  # fmt: skip
+        obs_fresh=z(N, dtype=torch.bool), recovery=REC if with_recovery else None,
+        scene_cfg=make_scene_cfg(ROBOT, N))  # fmt: skip
     if with_recovery:
         env.regime, env.recovery_episode = zero_regime(N), z(N, dtype=torch.bool)
         env.regime["hidden_frame"].fill_(-7)  # outside the mask nothing is written

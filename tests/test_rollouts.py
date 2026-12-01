@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import weakref
 
@@ -356,6 +357,14 @@ class TestRollOut(unittest.TestCase):
             self.assertTrue(replayed["push_applied"][W:, 1:3].any() and replayed["done"][W + 2, 5])
         _, env = run([trial(1), trial(2)], W, env=Capturing(2))
         self.assertEqual(env.captures, [])
+
+    def test_a_simulator_with_a_function_after_each_substep_is_not_captured(self):
+        # a graph would run a Python after_substep once, at the capture, and never on a replay: capture returns fn
+        sim = rollouts.Simulator.__new__(rollouts.Simulator)
+        sim.env = types.SimpleNamespace(pipe=types.SimpleNamespace(stateful=False), after_substep=lambda env: None)
+        sim.graphs = True
+        fn = lambda: None  # noqa: E731
+        self.assertIs(sim.capture(fn), fn)
 
 
 class TestWithoutReward(unittest.TestCase):

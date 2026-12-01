@@ -373,4 +373,7 @@ and (c) 2026 ETH Zurich, Chong Zhang. Data-derived files are excluded; see above
 - `train.py --recovery_*` trains recovery from placed lying starts against a hidden get-up reference, in the
   simulator and in imagination (`PRESET[recovery]`, with its control condition `PRESET[recovery_control]`):
   [RECOVERY.md](RECOVERY.md).
+- `TrackingSim` takes mjlab entities and sensors added beside the robot and a function called after every physics
+  substep ([ROLLOUTS.md](ROLLOUTS.md#added-entities-sensors-and-a-function-after-each-substep)); without them its
+  mjlab scene and its step are the release's.
 - [`tests/`](tests): unit tests that run on the CPU, `python -m unittest discover -s tests`.

@@ -242,12 +242,13 @@ class Simulator:
         as a CUDA graph, as train.py captures its collection step (collect_graphed_step), and the graph's replay, which
         runs the kernels captured from ``fn`` on the same tensors; the capture itself does not run ``fn``. The replay
         holds the graph, which is released with it; as with torch.cuda.CUDAGraph, the caller keeps ``fn`` (and so the
-        tensors the graph reads) as long as it uses the replay. ``fn`` itself when ``graphs`` is off or the robot's
-        sensing has a state (TrackingSim.observe then reads the host)."""
+        tensors the graph reads) as long as it uses the replay. ``fn`` itself when ``graphs`` is off, the robot's
+        sensing has a state (TrackingSim.observe then reads the host) or the simulator has an ``after_substep``
+        function (a Python function would run once, at the capture, and never on a replay)."""
         from mjlab.sim.sim_data import TorchArray
 
         env = self.env
-        if not self.graphs or env.pipe.stateful:
+        if not self.graphs or env.pipe.stateful or env.after_substep is not None:
             return fn
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
