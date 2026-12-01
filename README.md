@@ -376,4 +376,7 @@ and (c) 2026 ETH Zurich, Chong Zhang. Data-derived files are excluded; see above
 - `TrackingSim` takes mjlab entities and sensors added beside the robot and a function called after every physics
   substep ([ROLLOUTS.md](ROLLOUTS.md#added-entities-sensors-and-a-function-after-each-substep)); without them its
   mjlab scene and its step are the release's.
+- [`train.py`](src/blinkmimic2/train.py) `--obs_ref_pos_lin_vel` (off by default) appends to the policy observation
+  the reference root's position relative to the root and the root's linear velocity, both in the root's frame, with
+  uniform noise of 0.25 m and 0.5 m/s (`SensingCfg.noise_ref_pos`, `noise_lin_vel`); the tools read it from the run.
 - [`tests/`](tests): unit tests that run on the CPU, `python -m unittest discover -s tests`.

@@ -38,7 +38,7 @@ import blinkmimic2.networks as networks
 from blinkmimic2.dr import XiLayout
 from blinkmimic2.env import TrackingSim, make_sim
 from blinkmimic2.kinematics import Kinematics
-from blinkmimic2.mdp import MAX_STEP_REWARD, MDP
+from blinkmimic2.mdp import MAX_STEP_REWARD, MDP, mdp_kwargs
 from blinkmimic2.motion import MotionLib
 from blinkmimic2.networks import Policy, policy_kwargs
 from blinkmimic2.robot import get_robot
@@ -52,7 +52,8 @@ if not _run_args:  # a downloaded policy file alone: the flags it was trained wi
     _run_args = torch.load(sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[0], map_location="cpu", weights_only=False)["args"]
 motion = MotionLib.load(robot, kin, dev, _run_args.get("motion_dir"), args.bones_list or _run_args.get("bones_list"),
                          args.bones_lib or _run_args.get("bones_lib"), _run_args.get("motion_store", "full"))
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+          **mdp_kwargs(_run_args))
 C = len(motion.names)
 L = motion.clip_len.cpu()
 # with fewer than 1024 worlds the same checkpoint scores about 0.001 lower (256 / 512 worlds: 0.9478 / 0.9479
@@ -80,6 +81,8 @@ def evaluate_group(env: TrackingSim, cks: list[dict]) -> tuple[list[dict], int]:
     a0 = cks[0]["args"]
     K, Hh = a0["goal_frames"], a0["hist"]
     assert all(ck["args"]["goal_frames"] == K and ck["args"]["hist"] == Hh for ck in cks)
+    assert all(mdp_kwargs(ck["args"])["ref_pos_lin_vel"] == mdp.ref_pos_lin_vel for ck in cks), \
+        "a checkpoint's obs_ref_pos_lin_vel differs from the run's"
     networks.AMP_DTYPE = torch.bfloat16 if a0.get("amp", "none") == "bf16" and not args.fp32 else None
     blk = torch.arange(N, device=dev) // W  # checkpoint of each world
     # queue position of each world's current clip (per checkpoint block); world j of a block starts with ORDER[j]

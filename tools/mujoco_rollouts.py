@@ -32,7 +32,7 @@ import rollouts
 from blinkmimic2.dr import XiLayout
 from blinkmimic2.env import DECIMATION, PHYSICS_DT, TrackingSim, make_sim, placed_state
 from blinkmimic2.kinematics import Kinematics
-from blinkmimic2.mdp import MDP, flatten_state
+from blinkmimic2.mdp import MDP, flatten_state, mdp_kwargs
 from blinkmimic2.motion import CONTROL_DT, MotionLib
 from blinkmimic2.networks import Policy, policy_kwargs
 from blinkmimic2.robot import get_robot
@@ -722,6 +722,7 @@ def describe(args, run: dict, ckpt: str, ck: dict, library: dict, scene: dict, m
                      "action_noise": 0.0, "goal_frames": a_["goal_frames"], "hist": a_["hist"], "amp": a_["amp"],
                      "allow_tf32": True, "elementwise_rotations": True, "control_dt": CONTROL_DT,
                      "term_height": mdp.cfg.term_height, "term_tilt": mdp.cfg.term_tilt,
+                     "obs_ref_pos_lin_vel": mdp.ref_pos_lin_vel,
                      "reset_half_widths": {"position": robot.dr.reset_pos, "rotation": robot.dr.reset_rot,
                                            "velocity": robot.dr.reset_lin_vel + robot.dr.reset_ang_vel,
                                            "joints": robot.dr.reset_joint_pos},
@@ -812,8 +813,9 @@ def main(argv=None):
             record = {k: z[k] for k in ("command_row", "body_row", "start_state", "start_body_pos_w", "start_body_quat_w")}
     os.makedirs(args.out)
 
-    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
     a_ = ck["args"]
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+              **mdp_kwargs(a_))
     widths = lambda key: tuple(int(x) for x in a_[key].split(","))  # noqa: E731
     pi = Policy(mdp.obs_dim, motion.goal_dim(a_["goal_frames"]), robot.num_joints, hist=a_["hist"],
                 enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip

@@ -33,7 +33,8 @@ python tools/rollouts.py --run_dir logs/run_s1 --ckpt 6500 --scene scene.json --
   writes. The motion library is built from them as `tools/evaluate.py` builds it, so the scene's rows index the
   run's library.
 - A checkpoint with `pi`, `iteration` and `args` (`goal_frames`, `hist`, `enc_hidden`, `dec_hidden`, `amp`,
-  `pi_ref_skip`).
+  `pi_ref_skip`, and `obs_ref_pos_lin_vel` when the run has it: the policy's observation then also holds the
+  reference root position and the root linear velocity).
 - A missing file or key raises. The scene is checked against the library before the output directory is made.
 
 ## Environment and policy
@@ -188,7 +189,8 @@ an ended trial, which is not recorded. A replayed run differs from an eager run 
 - `bodies`: the names of the robot's tracked bodies in the order of the record, and the indices of `pelvis` and
   `torso_link` among them;
 - `settings`: evaluation mode, randomization and reset noise (off), the action noise (0), the policy's goal frames,
-  history and autocast, TF32, the elementwise rotation products, the control period, the termination thresholds, the half-widths of the uniforms and the
+  history and autocast, TF32, the elementwise rotation products, the control period, the termination thresholds, `obs_ref_pos_lin_vel` (whether the observation
+  holds the reference root position and the root linear velocity), the half-widths of the uniforms and the
   versions of torch, warp-lang, mujoco-warp and mjlab.
 
 `rollouts.npz`, written after the rollouts with `np.savez_compressed` (with `--uncompressed`, `np.savez`; `np.load`
@@ -308,6 +310,9 @@ MDP, and a stand-in for the simulator. The tests cover:
   at, for one record and side by side; the choice and order of trials; the refusals of a record that lacks a field,
   of two records of other trials, of another library and of a missing OpenGL backend; and, with `MUJOCO_GL=egl` when
   the backend is present, a small render (otherwise the tool's refusal).
+- `train.py --obs_ref_pos_lin_vel`: off, the observation and its noise equal the release's bit for bit; on, the two
+  terms against their formulas and their noise widths, a run without the key read as off, every MDP built in
+  `train.py` and the tools with the run's key, and the rollout loop's histories of the wider observation.
 
 They leave out what needs the simulator and a GPU: `rollouts.Simulator` (the placement through `TrackingSim.reset`,
 pushes written to the simulator, the command row held through `TrackingSim.step`, the reading of MuJoCo Warp's

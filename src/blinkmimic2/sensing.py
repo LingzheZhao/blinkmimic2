@@ -1,7 +1,8 @@
 """Policy observation as the robot's sensors and state estimator produce it.
 
 Observation layout (same as :meth:`blinkmimic2.mdp.MDP.obs`): q - q0 - offset, qd, angular velocity,
-projected gravity, previous action, reference-relative root orientation (6D). The default
+projected gravity, previous action, reference-relative root orientation (6D); the reference root position and the
+root linear velocity of ``MDP(ref_pos_lin_vel=True)`` only without the stateful chain below. The default
 :class:`SensingCfg` is the paper's: true state plus uniform noise (Table A.1). A robot can add its
 signal chain, as on a real robot's state estimator:
 
@@ -68,6 +69,10 @@ class SensingCfg:
     noise_gravity: float = 0.05
     noise_ref_ori: float = 0.05
     """Uniform observation-noise half-widths (defaults: paper Table A.1)."""
+    noise_ref_pos: float = 0.25
+    noise_lin_vel: float = 0.5
+    """Uniform noise half-widths of the reference root position and the root linear velocity, observed only with
+    MDP(ref_pos_lin_vel=True) (defaults: the BeyondMimic tracking code's observation with state estimation)."""
     delay_hold_prob: float | None = None
     """None: no observation delay. Otherwise a 0/1 policy-step lag per sensor group, kept with this
     probability each step and resampled otherwise."""
@@ -79,7 +84,7 @@ class SensingCfg:
         return self.delay_hold_prob is not None or self.imu is not None or self.joint_vel_filter is not None
 
 
-def obs_noise(cfg: SensingCfg, J: int) -> torch.Tensor:
+def obs_noise(cfg: SensingCfg, J: int, ref_pos_lin_vel: bool = False) -> torch.Tensor:
     return torch.cat(
         (
             torch.full((J,), cfg.noise_joint_pos),
@@ -89,6 +94,7 @@ def obs_noise(cfg: SensingCfg, J: int) -> torch.Tensor:
             torch.zeros(J),
             torch.full((6,), cfg.noise_ref_ori),
         )
+        + ((torch.full((3,), cfg.noise_ref_pos), torch.full((3,), cfg.noise_lin_vel)) if ref_pos_lin_vel else ())
     )
 
 
@@ -114,6 +120,9 @@ class ObsPipeline:
     """
 
     def __init__(self, robot: RobotSpec, mdp: MDP, layout: XiLayout, device: str, physics_dt: float):
+        if mdp.ref_pos_lin_vel and robot.sensing.stateful:
+            # raw_obs and the delay groups below repeat the observation's layout without the two terms
+            raise ValueError("MDP(ref_pos_lin_vel=True) (train.py --obs_ref_pos_lin_vel) needs a stateless SensingCfg")
         self.cfg, self.mdp, self.layout = robot.sensing, mdp, layout
         self.physics_dt = physics_dt
         self.stateful = self.cfg.stateful

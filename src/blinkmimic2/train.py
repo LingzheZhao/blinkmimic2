@@ -72,6 +72,11 @@ parser.add_argument("--dec_hidden", type=str, default="2048,1024,512,256", help=
 parser.add_argument("--pi_batch", type=int, default=2048, help="imagined rollouts per policy update")
 parser.add_argument("--pi_ref_skip", action=argparse.BooleanOptionalAction, default=True,
                     help="actions on top of the reference pose, a = (q_ref - q0) / alpha + network output")
+parser.add_argument("--obs_ref_pos_lin_vel", action=argparse.BooleanOptionalAction, default=False,
+                    help="the policy also observes, after its other terms, the reference root's position relative to the "
+                         "root and the root's linear velocity, both in the root's frame (uniform noise 0.25 m and 0.5 m/s, "
+                         "SensingCfg.noise_ref_pos and noise_lin_vel); tools/evaluate.py, tools/record_clips.py and "
+                         "tools/rollouts.py read it from the run")
 parser.add_argument("--lr", type=float, default=4e-4)
 parser.add_argument("--pi_lr_mult", type=float, default=1.6, help="policy learning rate = --lr x this")
 parser.add_argument("--lr_decay_iters", type=int, default=250_000, help="the cosine reaches its floor here (also a --phase key)")
@@ -191,7 +196,7 @@ import blinkmimic2.rotations as rotations
 from blinkmimic2.networks import Critic, Policy, WorldModel, policy_kwargs
 from blinkmimic2.mirror import Mirror
 from blinkmimic2.objective import actor_objective
-from blinkmimic2.mdp import flatten_state
+from blinkmimic2.mdp import flatten_state, mdp_kwargs
 from blinkmimic2.robot import get_robot
 from blinkmimic2.sensing import ObsPipeline
 from blinkmimic2 import recovery
@@ -248,7 +253,8 @@ if REC_SETTINGS is not None:
     print(f"recovery rows: {REC.counts}", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing, REWARD_CFG)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing, REWARD_CFG,
+          **mdp_kwargs(vars(args)))
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
