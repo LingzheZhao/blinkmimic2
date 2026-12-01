@@ -45,6 +45,14 @@ parser.add_argument("--joint_offset", type=str, nargs="+", default=None, metavar
                     help="half-range (rad) of the per-episode default joint position offset of the joints whose names match "
                          "the regular expression PATTERN; a joint takes the last pattern it matches, and every joint must "
                          "match one ('.*=0' gives no offset) (default: the robot's ranges, 0.01 on every joint of the G1)")
+parser.add_argument("--termination", type=str, default="root", choices=["root", "torso_and_end_effectors"],
+                    help="what ends an episode before its time limit. root: the root's (pelvis) height differs from the "
+                         "reference's by more than 0.25 m, or the z component of its projected gravity by more than 0.8. "
+                         "torso_and_end_effectors (as BeyondMimic's released code): the height of the torso link, of an "
+                         "ankle roll link or of a wrist yaw link differs from the reference's by more than 0.25 m, or the z "
+                         "component of the torso link's projected gravity by more than 0.8. The same errors give the soft "
+                         "termination of imagined rollouts and the danger ratio of exams; tools/evaluate.py, "
+                         "tools/record_clips.py and tools/rollouts.py apply the root's")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 # ---- learner (SuperMimic with the BlinkMimic changes) ----
 parser.add_argument("--num_envs", type=int, default=4096)
@@ -176,7 +184,7 @@ from blinkmimic2.buffer import ReplayBuffer
 from blinkmimic2.dr import XiLayout
 from blinkmimic2.env import PHYSICS_DT, TrackingSim, make_sim
 from blinkmimic2.kinematics import Kinematics
-from blinkmimic2.mdp import MAX_STEP_REWARD, MDP, inv_dim, unflatten_state
+from blinkmimic2.mdp import MAX_STEP_REWARD, MDP, RewardCfg, body_termination, inv_dim, unflatten_state
 from blinkmimic2.motion import CONTROL_DT, MotionLib
 import blinkmimic2.networks as networks
 import blinkmimic2.rotations as rotations
@@ -219,6 +227,12 @@ if JOINT_OFFSET is not None:
 if args.push_interval_s is not None:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, push_interval_s=tuple(args.push_interval_s),
                                                               push_velocity=tuple(args.push_velocity)))  # fmt: skip
+REWARD_CFG = RewardCfg()
+if args.termination == "torso_and_end_effectors":
+    try:
+        REWARD_CFG = body_termination(REWARD_CFG, robot.tracked_bodies)
+    except ValueError as e:
+        parser.error(f"--termination torso_and_end_effectors: {e} by {args.robot}")
 os.makedirs(args.log_dir, exist_ok=True)
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
@@ -234,7 +248,7 @@ if REC_SETTINGS is not None:
     print(f"recovery rows: {REC.counts}", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing, REWARD_CFG)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
