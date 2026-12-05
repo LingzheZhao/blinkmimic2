@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import json
 import math
 import os
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 import time
 
@@ -54,6 +56,13 @@ parser.add_argument("--termination", type=str, default="root", choices=["root", 
                          "termination of imagined rollouts and the danger ratio of exams; tools/evaluate.py, "
                          "tools/record_clips.py and tools/rollouts.py apply the root's")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+# ---- systems ----
+parser.add_argument("--batch_goal_enc", action=argparse.BooleanOptionalAction, default=False,
+                    help="encode all H x B imagined goals in one batch before the rollout instead of step by step")
+parser.add_argument("--static_compile", action=argparse.BooleanOptionalAction, default=False,
+                    help="specialize every torch.compile on static shapes (dynamic=False)")
+parser.add_argument("--abort_nonfinite", action=argparse.BooleanOptionalAction, default=True,
+                    help="abort training with exit code 3 when a logged world-model or policy loss is not finite")
 # ---- learner (SuperMimic with the BlinkMimic changes) ----
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--buffer_steps", type=int, default=1000, help="replay buffer length (simulator steps)")
@@ -447,6 +456,9 @@ def _critic_input(S, f, xi_n, g, root_offset=None):
     return torch.cat((mdp.critic_features(S, f, xi_n, root_offset), g), -1)
 
 
+if args.static_compile:  # every torch.compile below specializes on static shapes
+    torch.compile = functools.partial(torch.compile, dynamic=False)
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
 wm_rollout = torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
@@ -544,7 +556,7 @@ def dstart_mix(s, h):
 CLIP_FRAC = [torch.zeros(())]
 
 
-OPT = {"batch_goal_enc": False, "graph": GRAPH}  # code paths of the update
+OPT = {"batch_goal_enc": args.batch_goal_enc, "graph": GRAPH}  # code paths of the update
 
 
 @torch.no_grad()
@@ -604,8 +616,6 @@ def policy_update():
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
-    g0 = motion.goal(f, K)
-    g = g0
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
     if REC is not None:  # recovery: the regime of each imagined state, from the regime stored with the start
@@ -613,11 +623,13 @@ def policy_update():
     if BGE and not pipe.stateful:
         # the goals of an imagined rollout depend only on the reference frames f, f+1, ..., f+H, so they and the motion
         # latents are computed once for the whole horizon: one large GEMM chain instead of H small ones (same gradient)
-        fH = f.unsqueeze(0) + torch.arange(HZ + 1, device=dev).unsqueeze(-1)  # (H+1, B)
+        fH = f.unsqueeze(0) + torch.arange(HZ + 1, device=dev, dtype=f.dtype).unsqueeze(-1)  # (H+1, B)
         G_all = motion.goal(fH.flatten(), K).view(HZ + 1, B, -1)
         Z_all = pi.encode(G_all[:HZ].flatten(0, 1)).view(HZ, B, -1)
+        g0 = g = G_all[0]
     else:
         BGE = False
+        g0 = g = motion.goal(f, K)
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
@@ -911,17 +923,20 @@ if N_EX:
                 rot = (EX_ROTK[EX_CLIPS] % args.exam_pre_rot) == (EX_PRE_N[0] % args.exam_pre_rot)
                 todo = EX_CLIPS[near | rot]
             EX_PRE_N[0] += 1
-            for b0 in range(0, len(todo), 16384):
-                c = todo[b0 : b0 + 16384]
+            chunk = min(16384, len(EX_CLIPS))
+            for b0 in range(0, len(todo), chunk):
+                c = todo[b0 : b0 + chunk]
                 n = len(c)
-                f, end = motion.clip_start[c].clone(), motion.clip_end[c]
+                c_run = torch.cat((c, c[:1].expand(chunk - n))) if (args.static_compile and n < chunk) else c
+                m = len(c_run)
+                f, end = motion.clip_start[c_run].clone(), motion.clip_end[c_run]
                 S = tuple(x.clone() for x in motion.ref_state(f))
-                a_prev = torch.zeros(n, J, device=dev)
-                xi, xin = EX_XI1.expand(n, -1), EX_XIN1.expand(n, -1)
+                a_prev = torch.zeros(m, J, device=dev)
+                xi, xin = EX_XI1.expand(m, -1), EX_XIN1.expand(m, -1)
                 hist = mdp.obs(S, a_prev, xi, f).unsqueeze(1).repeat(1, Hh, 1)
-                dmax = torch.zeros(n, device=dev)
-                alive = torch.ones(n, dtype=torch.bool, device=dev)
-                ff = torch.full((n,), -1, dtype=torch.long, device=dev)
+                dmax = torch.zeros(m, device=dev)
+                alive = torch.ones(m, dtype=torch.bool, device=dev)
+                ff = torch.full((m,), -1, dtype=torch.long, device=dev)
                 pk = f.clone()
                 for t in range(args.exam_pre_steps):
                     a = pol(hist, motion.goal(f, K))
@@ -932,14 +947,14 @@ if N_EX:
                     dmax = torch.where(alive, torch.maximum(dmax, d), dmax)
                     ff = torch.where(alive & (d >= 1), f1, ff)
                     alive &= (f1 < end) & (d < 1)
-                    if t % 50 == 49 and not bool(alive.any()):
+                    if t % 50 == 49 and not bool(alive[:n].any()):
                         break
                     f = torch.minimum(f1, end - 1)
                     hist = torch.cat((hist[:, 1:], mdp.obs(S, a, xi, f).unsqueeze(1)), 1)
                     a_prev = a
-                EX_PD[c] = dmax
-                EX_PF[c] = ff.float()
-                EX_PK[c] = pk.float()
+                EX_PD[c] = dmax[:n]
+                EX_PF[c] = ff[:n].float()
+                EX_PK[c] = pk[:n].float()
                 EX_PT[c] = float(it)
             torch.cuda.synchronize()
             p = EX_PD[EX_CLIPS]
@@ -1431,6 +1446,12 @@ for it in range(start_it, args.iterations):
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
+        if args.abort_nonfinite and not (math.isfinite(row[3]) and math.isfinite(row[5])):  # fail fast: a NaN run is lost
+            print(f"NONFINITE_ABORT at it {it + 1}: wm {row[3]} pi {row[5]}", flush=True)
+            if CKPT_POOL is not None:
+                ckpt_wait(drain=True)
+                CKPT_POOL.shutdown()
+            sys.exit(3)
     wall = time.time() - t_start
     final_ck = it + 1 == args.iterations
     if (not final_ck and (it + 1) % args.ckpt_every == 0):
