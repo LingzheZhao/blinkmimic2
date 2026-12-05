@@ -392,4 +392,8 @@ and (c) 2026 ETH Zurich, Chong Zhang. Data-derived files are excluded; see above
   `--obs_ref_pos_lin_vel` metadata/outputs) and verify closed-loop observation assembly in `TrackingSim`;
   [`tools/eval_metrics.py`](tools/eval_metrics.py) reports fine-grained tracking and foot-contact metrics
   (`body_pos_cm`, `body_ori_deg`, `root_pos_cm`, `joint_deg`, `slip_cm_s`, `ref_slip_cm_s`, `contact_acc`, `pen_mm`).
+- [`tools/compare.py`](tools/compare.py), [`tools/time_to_target.py`](tools/time_to_target.py), and
+  [`tools/analyze_failure.py`](tools/analyze_failure.py) compare runs from `tools/evaluate.py` CSVs (Markdown tables,
+  wall-clock learning curves, and time-to-target across seeds) and diagnose recorded clip failures from
+  `tools/record_clips.py` `.npz` files.
 - [`tests/`](tests): unit tests that run on the CPU, `python -m unittest discover -s tests`.
