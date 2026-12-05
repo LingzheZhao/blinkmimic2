@@ -29,6 +29,8 @@ parser.add_argument("--iterations", type=int, default=6500)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--ckpt_every", type=int, default=500, help="deployed (averaged) policy checkpoints")
+parser.add_argument("--ckpt_minutes", type=float, default=0.0,
+                    help="also write a deployed-policy checkpoint every this many minutes of cumulative training wall-clock; 0 = off")
 parser.add_argument("--log_every", type=int, default=100)
 parser.add_argument("--resume", type=str, default=None, help="resume training from a full checkpoint (last.pt)")
 parser.add_argument("--max_hours", type=float, default=None,
@@ -184,6 +186,8 @@ if args.motion_dir and args.bones_list:
     parser.error("--motion_dir is read only with an empty --bones_list (--bones_list=)")
 if args.max_hours is not None and not (0 < args.max_hours < math.inf):
     parser.error("--max_hours must be finite and > 0")
+if not (0 <= args.ckpt_minutes < math.inf):
+    parser.error("--ckpt_minutes must be finite and >= 0")
 if args.resume is not None and not os.path.isfile(args.resume):
     parser.error(f"--resume: checkpoint not found: {args.resume}")
 if (args.push_interval_s is None) != (args.push_velocity is None):
@@ -1556,6 +1560,8 @@ def _save_atomic(obj, path):
 
 
 t_start = time.time() - wall_offset
+ckpt_interval_s = args.ckpt_minutes * 60.0
+next_ckpt_s = wall_offset + ckpt_interval_s
 t_log = time.time()
 step_acc = 0.0
 agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
@@ -1690,12 +1696,14 @@ for it in range(start_it, args.iterations):
             sys.exit(3)
     wall = time.time() - t_start
     out_of_time = args.max_hours is not None and wall >= args.max_hours * 3600
+    timed, next_ckpt_s = resume_util.advance_ckpt_timer(wall, next_ckpt_s, ckpt_interval_s)
     final_ck = it + 1 == args.iterations or out_of_time
-    if OCRIT and (final_ck or (it + 1) % args.ckpt_every == 0):
+    periodic_ck = (it + 1) % args.ckpt_every == 0 or timed
+    if OCRIT and (final_ck or periodic_ck):
         torch.cuda.current_stream().wait_stream(CRIT_SIDE)  # critic may be saved below
     if OVL and final_ck and OVL_PEND:
         ovl_ingest(stats)
-    if (not final_ck and (it + 1) % args.ckpt_every == 0):
+    if not final_ck and periodic_ck:
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1703,7 +1711,7 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif ((it + 1) % args.ckpt_every == 0 or final_ck):
+    elif final_ck:
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
