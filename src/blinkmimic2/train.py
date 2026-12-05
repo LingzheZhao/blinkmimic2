@@ -1196,23 +1196,12 @@ def collect_graphed_step():
         CG.update(obs_hist=obs_hist.clone(), f=env.f.clone(), ep_step=env.ep_step.clone(), a_prev=env.a_prev.clone())
         env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
     CG["calls"] += 1
-    if CG["calls"] <= 3:  # warmup on the default stream (or OVL_SIDE so its cuBLAS workspace is initialized)
-        if OVL:
-            cur = torch.cuda.current_stream()
-            OVL_SIDE.wait_stream(cur)
-            with torch.cuda.stream(OVL_SIDE):
-                out = _collect_core()
-            cur.wait_stream(OVL_SIDE)
-            for v in out.values():
-                if torch.is_tensor(v):
-                    v.record_stream(cur)
-                elif isinstance(v, dict):
-                    for t in v.values():
-                        if torch.is_tensor(t):
-                            t.record_stream(cur)
-        else:
-            out = _collect_core()
+    if CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
+        out = _collect_core()
     elif "graph" not in CG:
+        if OVL:  # initialize OVL_SIDE's cuBLAS workspace before capture (no Warp calls outside ScopedStream)
+            with torch.cuda.stream(OVL_SIDE):
+                _ = pi_act(torch.zeros(1, Hh, mdp.obs_dim, device=dev), torch.zeros(1, GOAL_DIM, device=dev))
         torch.cuda.synchronize()
         t0 = time.time()
         CG["graph"] = torch.cuda.CUDAGraph()

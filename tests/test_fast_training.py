@@ -266,6 +266,10 @@ class TestOverlapBufferAndInvariants(unittest.TestCase):
         self.assertIn("wm_update_g = Graphed(wm_update, full, own_stream=args.overlap_wm)", src)
         self.assertIn("critic_update_g = (Graphed(critic_update,", src)
         self.assertIn("own = OVL_SIDE if OVL else None", src)
+        # Warmup collection must stay on the default stream so Warp's default stream orders with it;
+        # OVL_SIDE's cuBLAS workspace is initialized with a Warp-free pi_act pass right before capture.
+        self.assertIn("if CG[\"calls\"] <= 3:  # warmup on the default stream", src)
+        self.assertIn("_ = pi_act(torch.zeros(1, Hh, mdp.obs_dim, device=dev)", src)
 
         # NONFINITE_ABORT exits with status 3
         self.assertIn("NONFINITE_ABORT at it", src)
