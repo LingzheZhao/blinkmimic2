@@ -30,6 +30,9 @@ parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--ckpt_every", type=int, default=500, help="deployed (averaged) policy checkpoints")
 parser.add_argument("--log_every", type=int, default=100)
+parser.add_argument("--resume", type=str, default=None, help="resume training from a full checkpoint (last.pt)")
+parser.add_argument("--max_hours", type=float, default=None,
+                    help="stop cleanly after this many hours of cumulative training wall-clock and write last.pt")
 parser.add_argument("--bones_lib", type=str, default=os.path.join(D, "lib_all.npz"), help="packed library (tools/prepare_bones.py)")
 parser.add_argument("--bones_list", type=str, default=os.path.join(D, "keep.txt"), help="clip names to train on, one per line")
 parser.add_argument("--motion_dir", type=os.path.abspath, default=None,
@@ -179,6 +182,10 @@ parser.add_argument("--recovery_seconds", type=float, nargs=2, default=argparse.
 args = parser.parse_args()
 if args.motion_dir and args.bones_list:
     parser.error("--motion_dir is read only with an empty --bones_list (--bones_list=)")
+if args.max_hours is not None and not (0 < args.max_hours < math.inf):
+    parser.error("--max_hours must be finite and > 0")
+if args.resume is not None and not os.path.isfile(args.resume):
+    parser.error(f"--resume: checkpoint not found: {args.resume}")
 if (args.push_interval_s is None) != (args.push_velocity is None):
     parser.error("give --push_interval_s and --push_velocity together")
 if args.push_interval_s is not None and not 0 < args.push_interval_s[0] <= args.push_interval_s[1] < math.inf:
@@ -219,6 +226,7 @@ from blinkmimic2.mdp import flatten_state, mdp_kwargs
 from blinkmimic2.robot import get_robot
 from blinkmimic2.sensing import ObsPipeline
 from blinkmimic2 import recovery
+from blinkmimic2 import resume as resume_util
 
 try:
     REC_SETTINGS = recovery.settings_from_args(args)
@@ -354,6 +362,21 @@ pi_avg = torch.optim.swa_utils.AveragedModel(pi, multi_avg_fn=torch.optim.swa_ut
 opt_v = torch.optim.Adam(critic.parameters(), **adam_kw())
 
 start_it, wall_offset, sim_steps = 0, 0.0, 0
+RESUME_CTRL = None
+if args.resume:
+    _ck = torch.load(args.resume, map_location=dev, weights_only=False)
+    try:
+        resume_util.validate_resume_checkpoint(_ck, args, args.resume)
+    except ValueError as e:
+        parser.error(str(e))
+    start_it, wall_offset, sim_steps, RESUME_CTRL = resume_util.restore_training_state(
+        _ck, wm, pi, critic, pi_avg, opt_wm, opt_pi, opt_v, NONFINITE
+    )
+    if REC is not None:
+        resume_util.restore_recovery_ctrl(RESUME_CTRL, IM_TRACKING_TOTAL)
+    print(f"--resume {args.resume}: iteration {start_it}, wall {wall_offset / 3600:.3f} h, sim_steps {sim_steps}"
+          + ("" if RESUME_CTRL is not None else " (no ctrl state: reset stats restart)"), flush=True)
+    del _ck
 
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
@@ -810,6 +833,7 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset, bin_fix=True,
                   recovery=REC)
+resume_util.restore_env_ctrl(env, RESUME_CTRL)
 env.aprev_ref = args.reset_aprev_ref
 if PHASE:
     env.aprev_gate = torch.ones((), dtype=torch.bool, device=dev)
@@ -837,6 +861,10 @@ if N_EX:
     EX_RUNF = torch.zeros(N_EX, dtype=torch.long, device=dev)  # frame of the running max danger of each exam world
     EX_WPI = torch.full((N_EX,), 1.0 / len(motion.names), device=dev)  # inclusion probability of each exam world's clip
     EX_IW = torch.full((len(motion.names),), float("nan"), device=dev)  # last exam: 1 / its inclusion probability
+    EX_PRE_N = [0]
+    EX_CTRL_TABLES = {"EX_D": EX_D, "EX_T": EX_T, "EX_K": EX_K, "EX_FF": EX_FF, "EX_KF": EX_KF,
+                      "EX_IW": EX_IW, "EX_PD": EX_PD, "EX_PT": EX_PT, "EX_PF": EX_PF, "EX_PK": EX_PK}
+    EX_RESTORED_PD = resume_util.restore_exam_ctrl(RESUME_CTRL, EX_CTRL_TABLES, EX_PRE_N, RAMP_OV)
 
 
     EX_PIC = torch.full((len(motion.names) + 1,), 1.0 / len(motion.names), device=dev)  # per clip, the inclusion probability of its last draw (+ a dump slot)
@@ -957,7 +985,7 @@ if N_EX:
         EX_XI1, EX_XIN1 = _e1.xi[:1].clone(), layout.normalize(_e1.xi)[:1].clone()
         del _e1
         _g = torch.Generator().manual_seed(args.seed + 7919)  # own stream: the training random stream is unchanged
-        EX_ROTK, EX_PRE_N = torch.randperm(len(motion.names), generator=_g).to(dev), [0]
+        EX_ROTK = torch.randperm(len(motion.names), generator=_g).to(dev)
 
         @torch.no_grad()
         def exam_preexam(it):
@@ -1020,7 +1048,7 @@ if N_EX:
                   f"score >= 1 {int((p >= 1).sum())}, 0.8-1 {int(((p >= 0.8) & (p < 1)).sum())}, "
                   f"0.5-0.8 {int(((p >= 0.5) & (p < 0.8)).sum())}" + dg, flush=True)  # fmt: skip
 
-        if not PHASE or phase_at(start_it)["exam_frac"] > 0:
+        if (not PHASE or phase_at(start_it)["exam_frac"] > 0) and not (EX_RESTORED_PD and bool(torch.isfinite(EX_PD[EX_CLIPS]).all())):
             exam_preexam(start_it)
     print(f"--exam: {N_EX} exam worlds over {len(EX_CLIPS)} clips, noise {EXAM_NOISE}"
           + (f", bank from their failures (window {48}, last {args.exam_every} its, rebuilt every "
@@ -1308,6 +1336,7 @@ def collect_sync(n_steps: int, stats: dict):
         ovl_ingest(stats)
 
 env.use_static_focus()
+resume_util.restore_env_ctrl(env, RESUME_CTRL, include_focus=True)
 assert not pipe.stateful, "captured collection: no sensing state"
 buffer.use_device_ptr(device_size=True)
 # captured sampling reads the buffer size on the device, so the graphs are captured at once
@@ -1507,9 +1536,10 @@ if REC is not None:  # RECOVERY.md, Records
                     "recovery_imagined_share_tracking,recovery_imagined_share_recovery,recovery_imagined_share_blend,"
                     "recovery_imagined_tracking_total,recovery_imagined_survival_recovery_starts,"
                     "recovery_clamped_share_values,recovery_clamped_share_targets,recovery_clamped_share_bootstrap")
-log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
-            + anchor_cols + ",pi_lr,pi_mult,nonfinite\n")  # fmt: skip
-log_f.flush()
+if new_log:
+    log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
+                + anchor_cols + ",pi_lr,pi_mult,nonfinite\n")  # fmt: skip
+    log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 # checkpoints: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
 CKPT_POOL, CKPT_PENDING = (ThreadPoolExecutor(max_workers=1)), []
@@ -1541,6 +1571,8 @@ def _to_cpu(o):
     return o
 
 
+if start_it >= args.iterations:
+    print(f"--resume: checkpoint iteration {start_it} already >= --iterations {args.iterations}, nothing to run", flush=True)
 for it in range(start_it, args.iterations):
     if OVL and OVL_PEND:  # previous iteration's side-stream collection (before anything here touches env/buffer)
         ovl_ingest(stats)
@@ -1657,7 +1689,8 @@ for it in range(start_it, args.iterations):
                 CKPT_POOL.shutdown()
             sys.exit(3)
     wall = time.time() - t_start
-    final_ck = it + 1 == args.iterations
+    out_of_time = args.max_hours is not None and wall >= args.max_hours * 3600
+    final_ck = it + 1 == args.iterations or out_of_time
     if OCRIT and (final_ck or (it + 1) % args.ckpt_every == 0):
         torch.cuda.current_stream().wait_stream(CRIT_SIDE)  # critic may be saved below
     if OVL and final_ck and OVL_PEND:
@@ -1670,11 +1703,18 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif ((it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations):
+    elif ((it + 1) % args.ckpt_every == 0 or final_ck):
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
               "pi_avg": pi_avg.state_dict() if pi_avg is not None else None, "wm_avg": None,
+              "ctrl": resume_util.collect_ctrl_state(
+                  env, NONFINITE,
+                  exam_tables=EX_CTRL_TABLES if N_EX else None,
+                  exam_pre_n=EX_PRE_N if N_EX else None,
+                  ramp_ov=RAMP_OV if N_EX else None,
+                  im_tracking_total=IM_TRACKING_TOTAL if REC is not None else None,
+              ),
               "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
         last = os.path.join(args.log_dir, "last.pt")
         torch.save(ck, last + ".tmp")
@@ -1683,6 +1723,9 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)
+    if out_of_time:
+        print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
+        break
 if CKPT_POOL is not None:  # every background checkpoint written (a failed write raises here: non-zero exit)
     ckpt_wait(drain=True)
     CKPT_POOL.shutdown()
