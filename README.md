@@ -379,4 +379,17 @@ and (c) 2026 ETH Zurich, Chong Zhang. Data-derived files are excluded; see above
 - [`train.py`](src/blinkmimic2/train.py) `--obs_ref_pos_lin_vel` (off by default) appends to the policy observation
   the reference root's position relative to the root and the root's linear velocity, both in the root's frame, with
   uniform noise of 0.25 m and 0.5 m/s (`SensingCfg.noise_ref_pos`, `noise_lin_vel`); the tools read it from the run.
+- [`train.py`](src/blinkmimic2/train.py) systems speed-ups (all opt-in except `--abort_nonfinite`): `--batch_goal_enc`,
+  `--static_compile`, `--overlap_wm`, `--overlap_critic`, `--overlap_collect` (~18–19% faster and 5.6–7.1 GB lower VRAM
+  on an RTX 4090 across tracking, recovery, and 3-phase `main` recipes; bundled as `PRESET[fast]`, `PRESET[main_fast]`,
+  `PRESET[baseline_fast]`, `PRESET[recovery_fast]` in [`scripts/presets.sh`](scripts/presets.sh)).
+- [`train.py`](src/blinkmimic2/train.py) `--resume <last.pt>` restores full training state (models, EMA, capturable
+  optimizers, reset/exam/recovery control state, and `train.csv` continuity); `--max_hours` stops cleanly at a
+  cumulative wall-clock budget and writes `last.pt`; `--ckpt_minutes` additionally saves background deployed-policy
+  checkpoints on a wall-clock cadence.
+- [`tools/export_onnx.py`](tools/export_onnx.py) and [`tools/play_onnx.py`](tools/play_onnx.py) export a trained policy
+  with one baked motion (`--motion <csv>` or `--bones_lib <npz> --clip <name>`) to BeyondMimic-style ONNX (including
+  `--obs_ref_pos_lin_vel` metadata/outputs) and verify closed-loop observation assembly in `TrackingSim`;
+  [`tools/eval_metrics.py`](tools/eval_metrics.py) reports fine-grained tracking and foot-contact metrics
+  (`body_pos_cm`, `body_ori_deg`, `root_pos_cm`, `joint_deg`, `slip_cm_s`, `ref_slip_cm_s`, `contact_acc`, `pen_mm`).
 - [`tests/`](tests): unit tests that run on the CPU, `python -m unittest discover -s tests`.

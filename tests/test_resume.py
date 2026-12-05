@@ -53,19 +53,21 @@ class TestResumeCLI(unittest.TestCase):
                 a = json.load(f)
             self.assertIsNone(a["resume"])
             self.assertIsNone(a["max_hours"])
+            self.assertEqual(a["ckpt_minutes"], 0.0)
 
             fake_ck = os.path.join(d, "last.pt")
             open(fake_ck, "wb").close()
             r2 = train(os.path.join(d, "run2"), *preset("recovery_control"),
-                       "--resume", fake_ck, "--max_hours", "0.25",
+                       "--resume", fake_ck, "--max_hours", "0.25", "--ckpt_minutes", "3.0",
                        "--bones_list", os.path.join(d, "missing.txt"))
             self.assertEqual(r2.returncode, 1, r2.stderr[-2000:])
             with open(os.path.join(d, "run2", "args.json")) as f:
                 a2 = json.load(f)
             self.assertEqual(a2["resume"], fake_ck)
             self.assertAlmostEqual(a2["max_hours"], 0.25)
+            self.assertAlmostEqual(a2["ckpt_minutes"], 3.0)
 
-    def test_refuses_missing_resume_and_bad_max_hours(self):
+    def test_refuses_missing_resume_and_bad_budgets(self):
         with tempfile.TemporaryDirectory() as d:
             r = train(os.path.join(d, "run"), "--resume", os.path.join(d, "nonexistent.pt"))
             self.assertEqual(r.returncode, 2)
@@ -76,6 +78,28 @@ class TestResumeCLI(unittest.TestCase):
                     r = train(os.path.join(d, "run"), "--max_hours", bad)
                     self.assertEqual(r.returncode, 2)
                     self.assertIn("--max_hours must be finite and > 0", r.stderr)
+
+            for bad in ("-0.5", "nan", "inf"):
+                with self.subTest(ckpt_minutes=bad):
+                    r = train(os.path.join(d, "run"), "--ckpt_minutes", bad)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn("--ckpt_minutes must be finite and >= 0", r.stderr)
+
+    def test_fast_presets_parse_cleanly(self):
+        self.assertEqual(preset("main"), [])
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("fast", "main_fast", "baseline_fast", "recovery_fast"):
+                with self.subTest(preset=name):
+                    run_dir = os.path.join(d, name)
+                    r = train(run_dir, *preset(name), "--bones_list", os.path.join(d, "missing.txt"))
+                    self.assertEqual(r.returncode, 1, r.stderr[-2000:])
+                    with open(os.path.join(run_dir, "args.json")) as f:
+                        a = json.load(f)
+                    for k in ("batch_goal_enc", "static_compile", "overlap_wm", "overlap_critic", "overlap_collect", "abort_nonfinite"):
+                        self.assertTrue(a[k], f"{name} missing {k}")
+                    if name == "recovery_fast":
+                        self.assertAlmostEqual(a["recovery_share"], 0.5)
+                        self.assertFalse(a["pi_ref_skip"])
 
 
 class TestResumeStateRoundTrip(unittest.TestCase):
@@ -221,6 +245,20 @@ class TestResumeStateRoundTrip(unittest.TestCase):
         orig_G = env_mismatch.bin_G.clone()
         resume_util.restore_env_ctrl(env_mismatch, ctrl)
         self.assertTrue(torch.equal(env_mismatch.bin_G, orig_G))
+
+    def test_advance_ckpt_timer(self):
+        # disabled
+        self.assertEqual(resume_util.advance_ckpt_timer(500.0, 0.0, 0.0), (False, 0.0))
+        # before deadline
+        self.assertEqual(resume_util.advance_ckpt_timer(179.9, 180.0, 180.0), (False, 180.0))
+        # exact deadline advances one interval
+        self.assertEqual(resume_util.advance_ckpt_timer(180.0, 180.0, 180.0), (True, 360.0))
+        # slow pause skips multiple intervals so next iter does not spam checkpoints
+        self.assertEqual(resume_util.advance_ckpt_timer(600.0, 180.0, 180.0), (True, 720.0))
+        # resumed run with wall_offset = 1000s, interval = 180s -> first timed ckpt at 1180s
+        nxt = 1000.0 + 180.0
+        self.assertEqual(resume_util.advance_ckpt_timer(1100.0, nxt, 180.0), (False, 1180.0))
+        self.assertEqual(resume_util.advance_ckpt_timer(1185.0, nxt, 180.0), (True, 1360.0))
 
 
 if __name__ == "__main__":

@@ -161,3 +161,12 @@ def restore_recovery_ctrl(ctrl: dict[str, Any] | None, im_tracking_total: list[i
     """Restore cumulative recovery log counters."""
     if ctrl and im_tracking_total is not None and "recovery" in ctrl:
         im_tracking_total[0] = int(ctrl["recovery"].get("im_tracking_total", 0))
+
+
+def advance_ckpt_timer(wall_s: float, next_ckpt_s: float, interval_s: float) -> tuple[bool, float]:
+    """Check whether a wall-clock periodic checkpoint is due and advance the next deadline past ``wall_s``."""
+    if interval_s <= 0 or wall_s < next_ckpt_s:
+        return False, next_ckpt_s
+    while next_ckpt_s <= wall_s:
+        next_ckpt_s += interval_s
+    return True, next_ckpt_s
