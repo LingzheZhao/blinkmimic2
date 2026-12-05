@@ -4,11 +4,14 @@ frontier practice, a deployment stream and a step size planned for the budget. T
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
+import functools
 import json
 import math
 import os
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 import time
 
@@ -54,6 +57,22 @@ parser.add_argument("--termination", type=str, default="root", choices=["root", 
                          "termination of imagined rollouts and the danger ratio of exams; tools/evaluate.py, "
                          "tools/record_clips.py and tools/rollouts.py apply the root's")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+# ---- systems ----
+parser.add_argument("--batch_goal_enc", action=argparse.BooleanOptionalAction, default=False,
+                    help="encode all H x B imagined goals in one batch before the rollout instead of step by step")
+parser.add_argument("--static_compile", action=argparse.BooleanOptionalAction, default=False,
+                    help="specialize every torch.compile on static shapes (dynamic=False)")
+parser.add_argument("--overlap_wm", action=argparse.BooleanOptionalAction, default=False,
+                    help="run world-model updates on a side CUDA stream concurrently with the policy update "
+                         "(imagination and the deployment stream use a copy of the world model from iteration start)")
+parser.add_argument("--overlap_critic", action=argparse.BooleanOptionalAction, default=False,
+                    help="run critic updates on a side CUDA stream concurrently with the next policy update "
+                         "(bootstrapping uses a copy of the critic one update round older)")
+parser.add_argument("--overlap_collect", action=argparse.BooleanOptionalAction, default=False,
+                    help="run the captured collection step on a side CUDA stream with a policy snapshot, overlapping "
+                         "the updates; its transitions and normalizers enter at the next iteration")
+parser.add_argument("--abort_nonfinite", action=argparse.BooleanOptionalAction, default=True,
+                    help="abort training with exit code 3 when a logged world-model or policy loss is not finite")
 # ---- learner (SuperMimic with the BlinkMimic changes) ----
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--buffer_steps", type=int, default=1000, help="replay buffer length (simulator steps)")
@@ -312,7 +331,8 @@ critic = Critic(CRITIC_IN).to(dev)
 VMAX = (MAX_STEP_REWARD + max(args.contact_reward, 0.0) * 2 * CONTROL_DT) / (1 - args.gamma)  # bound on the critic value (largest per-step reward over 1 - gamma)
 if REC is not None:  # the tracking part of the step reward is scaled by up to the recovery reward scale
     VMAX = recovery.value_bound(args.gamma, args.contact_reward, REC.settings.reward_scale)
-VCL = torch.zeros(4, device=dev)  # summed clamped fractions (GAE V, targets, actor bootstrap), count
+VCL_CRIT = torch.zeros(3, device=dev)  # summed clamped fractions (GAE V, targets), count (written by critic_fit)
+VCL_BOOT = torch.zeros((), device=dev)  # summed clamped fraction of actor bootstrap (written by policy_update)
 if REC is not None:  # recovery log columns, summed on the device by the captured steps, read and zeroed at each log row
     SIM_COUNTS = torch.zeros(8, dtype=torch.long, device=dev)  # collect: see _collect_core
     IM_COUNTS = torch.zeros(3, dtype=torch.long, device=dev)  # imagined controls by the regime they start in
@@ -385,7 +405,7 @@ CLIP_STATS = []
 
 def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
     a = pi(o_hist, g)
-    S1 = wm.step(S, a, a_prev, xi_n)
+    S1 = wm_imag.step(S, a, a_prev, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
@@ -395,7 +415,7 @@ def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
 def _imag_step_z(S, o_hist, a_prev, f, xi, xi_n, g, z, g1):
     """``_imag_step`` with the motion latent z = encode(g) and the next goal g1 computed beforehand."""
     a = pi(o_hist, g, z)
-    S1 = wm.step(S, a, a_prev, xi_n)
+    S1 = wm_imag.step(S, a, a_prev, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
@@ -405,7 +425,7 @@ def _imag_step_z(S, o_hist, a_prev, f, xi, xi_n, g, z, g1):
 def _imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
     a = pi(o_hist, g)
-    S1 = wm.step(S, a, a_prev, xi_n)
+    S1 = wm_imag.step(S, a, a_prev, xi_n)
     f1 = f + 1
     gyro, accel = pipe.imu_from_states(S, S1, CONTROL_DT) if robot.sensing.imu is not None else (None, None)
     st = pipe.filter_update(st, S1[5], gyro, accel, xi, CONTROL_DT, noise=True, ctrl_rate=True)
@@ -447,6 +467,33 @@ def _critic_input(S, f, xi_n, g, root_offset=None):
     return torch.cat((mdp.critic_features(S, f, xi_n, root_offset), g), -1)
 
 
+if args.static_compile:  # every torch.compile below specializes on static shapes
+    torch.compile = functools.partial(torch.compile, dynamic=False)
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+if args.overlap_wm:
+    wm_imag = copy.deepcopy(wm)  # imagination and deployment stream read this snapshot (synced at iteration start)
+    for _p in wm_imag.parameters():
+        _p.requires_grad_(False)
+    WM_SYNC = (list(wm_imag.parameters()) + list(wm_imag.buffers()),
+               [t.detach() for t in list(wm.parameters()) + list(wm.buffers())])
+    WM_SIDE = torch.cuda.Stream()
+else:
+    wm_imag = wm
+OCRIT = args.overlap_critic
+if OCRIT:
+    critic_imag = copy.deepcopy(critic)  # policy bootstrap reads this snapshot (synced before each critic update)
+    for _p in critic_imag.parameters():
+        _p.requires_grad_(False)
+    CRIT_SYNC = (list(critic_imag.parameters()) + list(critic_imag.buffers()),
+                 [t.detach() for t in list(critic.parameters()) + list(critic.buffers())])
+    CRIT_SIDE = torch.cuda.Stream()
+    # policy_update writes critic inputs to CB; snapshotted to CD before CRIT_SIDE reads them
+    CB = {"X": torch.zeros(HZ + 1, args.pi_batch, CRITIC_IN, device=dev),
+          "r": torch.zeros(HZ, args.pi_batch, device=dev),
+          "d": torch.zeros(HZ, args.pi_batch, device=dev)}
+    CD = {k: torch.zeros_like(v) for k, v in CB.items()}
+else:
+    critic_imag = critic
 wm_rollout = torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
@@ -544,7 +591,7 @@ def dstart_mix(s, h):
 CLIP_FRAC = [torch.zeros(())]
 
 
-OPT = {"batch_goal_enc": False, "graph": GRAPH}  # code paths of the update
+OPT = {"batch_goal_enc": args.batch_goal_enc, "graph": GRAPH}  # code paths of the update
 
 
 @torch.no_grad()
@@ -561,32 +608,70 @@ class Graphed:
     """Run ``fn`` eagerly until ``ready()``; then eagerly on a side stream for ``warmup`` calls, capture it as a CUDA
     graph on the next call and replay it from then on. Each call is one update; outputs are cloned out of the graph pool."""
 
-    def __init__(self, fn, ready, warmup: int = 3):
+    def __init__(self, fn, ready, warmup: int = 3, own_stream: bool = False):
         self.fn, self.ready, self.warmup, self.calls, self.graph, self.out = fn, ready, warmup, 0, None, None
+        # own_stream: capture on a dedicated stream. Graphs captured on torch's shared default capture stream share its
+        # cuBLAS workspace, so they must never replay concurrently (overlap_* replays graphs concurrently)
+        self.cap_stream = torch.cuda.Stream() if own_stream else None
 
     def __call__(self):
         if self.graph is None and not self.ready():
             return self.fn()
         self.calls += 1
         if self.calls <= self.warmup:
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
+            side = self.cap_stream if self.cap_stream is not None else torch.cuda.Stream()
+            cur = torch.cuda.current_stream()
+            side.wait_stream(cur)
             with torch.cuda.stream(side):
                 out = self.fn()
-            torch.cuda.current_stream().wait_stream(side)
+            cur.wait_stream(side)
+            for x in out:
+                if torch.is_tensor(x):
+                    x.record_stream(cur)
             return out
         if self.graph is None:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()  # return the eager phase's cached blocks before the graph takes its own pool
             t0 = time.time()
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):
+            with torch.cuda.graph(self.graph, stream=self.cap_stream):
                 self.out = self.fn()
             torch.cuda.synchronize()
             print(f"cuda_graph: captured {self.fn.__name__} in {time.time() - t0:.1f} s, "
                   f"{torch.cuda.memory_reserved() / 2**30:.1f} GB reserved", flush=True)  # fmt: skip
         self.graph.replay()
         return tuple(x.clone() for x in self.out)
+
+
+def critic_fit(X, rews, dones):
+    """GAE(lambda) targets over imagined transitions and critic regression epochs."""
+    v_loss = torch.zeros((), device=dev)
+    critic.norm.update(X)
+    with torch.no_grad():
+        Vx = critic(X)
+        VCL_CRIT[0].add_((Vx > VMAX).float().mean())
+        Vx = Vx.clamp(max=VMAX)
+        targets = (gae_targets_c)(Vx, rews, dones)  # (H, B)
+        VCL_CRIT[1].add_((targets > VMAX).float().mean())
+        VCL_CRIT[2].add_(1.0)
+        targets = targets.clamp(max=VMAX)
+    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+    n = Xf.shape[0]
+    mb = n // args.critic_minibatches
+    for _ in range(args.critic_epochs):
+        perm = torch.randperm(n, device=dev)
+        for i in range(args.critic_minibatches):
+            idx = perm[i * mb : (i + 1) * mb]
+            v_loss = (critic_loss_c)(Xf[idx], Yf[idx])
+            opt_v.zero_grad(set_to_none=True)
+            v_loss.backward()
+            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+            opt_v.step()
+    return v_loss
+
+
+def critic_update():
+    return (critic_fit(CD["X"], CD["r"], CD["d"]).detach(),)
 
 
 def policy_update():
@@ -601,11 +686,11 @@ def policy_update():
         with torch.no_grad():
             o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
         o_hist = mdp.add_noise(o_hist)
-    set_requires_grad(wm, False)
-    set_requires_grad(critic, False)
+    if not args.overlap_wm:  # with --overlap_wm, wm_imag never needs gradients and wm trains concurrently
+        set_requires_grad(wm, False)
+    if not OCRIT:  # with --overlap_critic, critic_imag never needs gradients and critic trains concurrently
+        set_requires_grad(critic, False)
     B = args.pi_batch
-    g0 = motion.goal(f, K)
-    g = g0
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
     if REC is not None:  # recovery: the regime of each imagined state, from the regime stored with the start
@@ -613,11 +698,13 @@ def policy_update():
     if BGE and not pipe.stateful:
         # the goals of an imagined rollout depend only on the reference frames f, f+1, ..., f+H, so they and the motion
         # latents are computed once for the whole horizon: one large GEMM chain instead of H small ones (same gradient)
-        fH = f.unsqueeze(0) + torch.arange(HZ + 1, device=dev).unsqueeze(-1)  # (H+1, B)
+        fH = f.unsqueeze(0) + torch.arange(HZ + 1, device=dev, dtype=f.dtype).unsqueeze(-1)  # (H+1, B)
         G_all = motion.goal(fH.flatten(), K).view(HZ + 1, B, -1)
         Z_all = pi.encode(G_all[:HZ].flatten(0, 1)).view(HZ, B, -1)
+        g0 = g = G_all[0]
     else:
         BGE = False
+        g0 = g = motion.goal(f, K)
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
@@ -646,51 +733,13 @@ def policy_update():
         r = r - PEN * d
     rews, dones = (r_log if args.pen_horizon_only else r).detach(), d.detach()
 
-    def critic_fit():
-        # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
-        v_loss = torch.zeros(())
-        with torch.no_grad():
-            S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
-            f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
-            g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
-            xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-            off_c = None
-            if REC is not None:  # a recovering state's value reads its hidden row and that row's goal
-                f_c = torch.where(torch.stack([R["recovering"] for R in Regs]).flatten(),
-                                  torch.stack([R["hidden_frame"] for R in Regs]).flatten(), f_c)
-                g_c = motion.goal(f_c, K)
-                off_c = torch.stack([R["command_offset"] for R in Regs]).flatten(0, 1)
-            X = critic_input_c(S_c, f_c, xi_c, g_c, off_c).view(HZ + 1, B, -1)
-        critic.norm.update(X)
-        with torch.no_grad():
-            Vx = critic(X)
-            VCL[0].add_((Vx > VMAX).float().mean())
-            Vx = Vx.clamp(max=VMAX)
-            targets = (gae_targets_c)(Vx, rews, dones)  # (H, B)
-            VCL[1].add_((targets > VMAX).float().mean())
-            VCL[3].add_(1.0)
-            targets = targets.clamp(max=VMAX)
-        Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
-        n = Xf.shape[0]
-        mb = n // args.critic_minibatches
-        for _ in range(args.critic_epochs):
-            perm = torch.randperm(n, device=dev)
-            for i in range(args.critic_minibatches):
-                idx = perm[i * mb : (i + 1) * mb]
-                v_loss = (critic_loss_c)(Xf[idx], Yf[idx])
-                opt_v.zero_grad(set_to_none=True)
-                v_loss.backward()
-                nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-                opt_v.step()
-        return v_loss
-
     if REC is None:
-        v_boot = critic(critic_input_c(S, f, xi_n, g))
+        v_boot = critic_imag(critic_input_c(S, f, xi_n, g))
     else:  # as critic_fit
         f_v = torch.where(Regs[-1]["recovering"], Regs[-1]["hidden_frame"], f)
-        v_boot = critic(critic_input_c(S, f_v, xi_n, motion.goal(f_v, K), Regs[-1]["command_offset"]))
+        v_boot = critic_imag(critic_input_c(S, f_v, xi_n, motion.goal(f_v, K), Regs[-1]["command_offset"]))
     if v_boot is not None:
-        VCL[2].add_((v_boot.detach() > VMAX).float().mean())
+        VCL_BOOT.add_((v_boot.detach() > VMAX).float().mean())
         v_boot = v_boot.clamp(max=VMAX)
     # CUDA graphs: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, 1.0, loop_cumprod=GR)
@@ -730,9 +779,28 @@ def policy_update():
             ema_update()
         else:
             pi_avg.update_parameters(pi)
-    set_requires_grad(wm, True)
-    set_requires_grad(critic, True)
-    v_loss = critic_fit()
+    if not args.overlap_wm:
+        set_requires_grad(wm, True)
+    if not OCRIT:
+        set_requires_grad(critic, True)
+    # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
+    with torch.no_grad():
+        S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
+        f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
+        g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
+        xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+        off_c = None
+        if REC is not None:  # a recovering state's value reads its hidden row and that row's goal
+            f_c = torch.where(torch.stack([R["recovering"] for R in Regs]).flatten(),
+                              torch.stack([R["hidden_frame"] for R in Regs]).flatten(), f_c)
+            g_c = motion.goal(f_c, K)
+            off_c = torch.stack([R["command_offset"] for R in Regs]).flatten(0, 1)
+        X = critic_input_c(S_c, f_c, xi_c, g_c, off_c).view(HZ + 1, B, -1)
+    if OCRIT:  # critic trains in critic_update on CRIT_SIDE (main loop)
+        CB["X"].copy_(X), CB["r"].copy_(rews), CB["d"].copy_(dones)
+        v_loss = torch.zeros((), device=dev)
+    else:
+        v_loss = critic_fit(X, rews, dones)
     return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
 
 
@@ -911,17 +979,20 @@ if N_EX:
                 rot = (EX_ROTK[EX_CLIPS] % args.exam_pre_rot) == (EX_PRE_N[0] % args.exam_pre_rot)
                 todo = EX_CLIPS[near | rot]
             EX_PRE_N[0] += 1
-            for b0 in range(0, len(todo), 16384):
-                c = todo[b0 : b0 + 16384]
+            chunk = min(16384, len(EX_CLIPS))
+            for b0 in range(0, len(todo), chunk):
+                c = todo[b0 : b0 + chunk]
                 n = len(c)
-                f, end = motion.clip_start[c].clone(), motion.clip_end[c]
+                c_run = torch.cat((c, c[:1].expand(chunk - n))) if (args.static_compile and n < chunk) else c
+                m = len(c_run)
+                f, end = motion.clip_start[c_run].clone(), motion.clip_end[c_run]
                 S = tuple(x.clone() for x in motion.ref_state(f))
-                a_prev = torch.zeros(n, J, device=dev)
-                xi, xin = EX_XI1.expand(n, -1), EX_XIN1.expand(n, -1)
+                a_prev = torch.zeros(m, J, device=dev)
+                xi, xin = EX_XI1.expand(m, -1), EX_XIN1.expand(m, -1)
                 hist = mdp.obs(S, a_prev, xi, f).unsqueeze(1).repeat(1, Hh, 1)
-                dmax = torch.zeros(n, device=dev)
-                alive = torch.ones(n, dtype=torch.bool, device=dev)
-                ff = torch.full((n,), -1, dtype=torch.long, device=dev)
+                dmax = torch.zeros(m, device=dev)
+                alive = torch.ones(m, dtype=torch.bool, device=dev)
+                ff = torch.full((m,), -1, dtype=torch.long, device=dev)
                 pk = f.clone()
                 for t in range(args.exam_pre_steps):
                     a = pol(hist, motion.goal(f, K))
@@ -932,14 +1003,14 @@ if N_EX:
                     dmax = torch.where(alive, torch.maximum(dmax, d), dmax)
                     ff = torch.where(alive & (d >= 1), f1, ff)
                     alive &= (f1 < end) & (d < 1)
-                    if t % 50 == 49 and not bool(alive.any()):
+                    if t % 50 == 49 and not bool(alive[:n].any()):
                         break
                     f = torch.minimum(f1, end - 1)
                     hist = torch.cat((hist[:, 1:], mdp.obs(S, a, xi, f).unsqueeze(1)), 1)
                     a_prev = a
-                EX_PD[c] = dmax
-                EX_PF[c] = ff.float()
-                EX_PK[c] = pk.float()
+                EX_PD[c] = dmax[:n]
+                EX_PF[c] = ff[:n].float()
+                EX_PK[c] = pk[:n].float()
                 EX_PT[c] = float(it)
             torch.cuda.synchronize()
             p = EX_PD[EX_CLIPS]
@@ -1038,6 +1109,22 @@ def front_refresh(it):
 
 
 CG = {"calls": 0}  # captured collection step: static tensors and the graph
+OVL = args.overlap_collect
+if OVL:
+    pi_act = copy.deepcopy(pi).requires_grad_(False)  # acting snapshot synced each iteration
+    _ovl_dst = list(pi_act.parameters()) + list(pi_act.buffers())
+    _ovl_src = [t.detach() for t in list(pi.parameters()) + list(pi.buffers())]
+    if N_EX:  # exam worlds act with a snapshot of the deployed (Polyak) policy
+        pi_avg_act = copy.deepcopy(pi_avg.module).requires_grad_(False)
+        _ovl_dst += list(pi_avg_act.parameters()) + list(pi_avg_act.buffers())
+        _ovl_src += [t.detach() for t in list(pi_avg.module.parameters()) + list(pi_avg.module.buffers())]
+    else:
+        pi_avg_act = None
+    OVL_SYNC = (_ovl_dst, _ovl_src)
+    OVL_KEYS = sorted(set(buffer.fields) | {"s", "s1", "a", "a_prev", "xi"}
+                      | ({"recovery_switch", "recovery_stop"} if REC is not None else set()))
+    OVL_SIDE, OVL_PEND = torch.cuda.Stream(), []
+    OVL_STATS = (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum"))
 
 
 @torch.no_grad()
@@ -1048,12 +1135,15 @@ def _collect_core():
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
-    pi.goal_norm.update(g)
-    a = pi(oh_new, g)
+    if OVL:  # --overlap_collect: act with the snapshot; buffer, normalizers and SIM_COUNTS update in ovl_ingest
+        a = pi_act(oh_new, g)
+    else:
+        pi.obs_norm.update(o)
+        pi.goal_norm.update(g)
+        a = pi(oh_new, g)
     a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
     if N_EX:  # exam worlds: the deployed (Polyak) policy plus noise
-        ae = pi_avg.module(oh_new[-N_EX:], g[-N_EX:]).to(a.dtype)
+        ae = (pi_avg_act if OVL else pi_avg.module)(oh_new[-N_EX:], g[-N_EX:]).to(a.dtype)
         ae = torch.clamp(ae + EXAM_NOISE * torch.randn_like(ae), -20, 20)
         if PHASE:  # exam slots outside the current share run practice episodes
             ae = torch.where(env.exam[-N_EX:, None], ae, a[-N_EX:])
@@ -1061,21 +1151,25 @@ def _collect_core():
     out = env.step_core(a)
     if N_EX:  # before the resets below, which draw the next exam clips from the updated table
         exam_record(out)
-    buffer.add_device(out)
-    S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-    if REC is not None:
-        # SIM_COUNTS: first controls of episodes; of them, recovery starts; of those, starts whose pelvis x axis is within
-        # 0.1 of vertical (the heading of rotations.yaw_mat is ill-defined there); collected rows by the regime of s
-        # (tracking, recovery, blend); switches; stops
-        first, rec0 = out["ep_step"] == 0, out["recovering"]
-        low_heading = torch.hypot(S0[1][:, 0, 0], S0[1][:, 1, 0]) < 0.1
-        by_regime = (recovery.regime(rec0, out["blend_left"]).unsqueeze(-1) == torch.arange(3, device=dev)).sum(0)
-        SIM_COUNTS.add_(torch.cat((torch.stack((first.sum(), (first & rec0).sum(), (first & rec0 & low_heading).sum())),
-                                   by_regime, torch.stack((out["recovery_switch"].sum(), out["recovery_stop"].sum())))))
-    wm_in, wm_out, wm_inc = (wm_norm_data_c)(S0, S1, out["a"], out["a_prev"], out["xi"])
-    wm.in_norm.update(wm_in)
-    wm.out_norm.update(wm_out)
-    wm.inc_norm.update(wm_inc)
+    if OVL:
+        stash = {k: out[k].clone() for k in OVL_KEYS}
+        stash["o"], stash["g"] = o.clone(), g.clone()
+    else:
+        buffer.add_device(out)
+        S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
+        if REC is not None:
+            # SIM_COUNTS: first controls of episodes; of them, recovery starts; of those, starts whose pelvis x axis is within
+            # 0.1 of vertical (the heading of rotations.yaw_mat is ill-defined there); collected rows by the regime of s
+            # (tracking, recovery, blend); switches; stops
+            first, rec0 = out["ep_step"] == 0, out["recovering"]
+            low_heading = torch.hypot(S0[1][:, 0, 0], S0[1][:, 1, 0]) < 0.1
+            by_regime = (recovery.regime(rec0, out["blend_left"]).unsqueeze(-1) == torch.arange(3, device=dev)).sum(0)
+            SIM_COUNTS.add_(torch.cat((torch.stack((first.sum(), (first & rec0).sum(), (first & rec0 & low_heading).sum())),
+                                       by_regime, torch.stack((out["recovery_switch"].sum(), out["recovery_stop"].sum())))))
+        wm_in, wm_out, wm_inc = (wm_norm_data_c)(S0, S1, out["a"], out["a_prev"], out["xi"])
+        wm.in_norm.update(wm_in)
+        wm.out_norm.update(wm_out)
+        wm.inc_norm.update(wm_inc)
     oh.copy_(oh_new)
     # the simulator wrapper rebinds these per step: copy them back into the static tensors the graph reads
     CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
@@ -1087,6 +1181,8 @@ def _collect_core():
     core.update(ep_len=torch.where(n > 0, out["ep_len_sum"] / n.clamp(min=1), nan),
                 ep_ret=torch.where(n > 0, out["ep_ret_norm_sum"] / n.clamp(min=1), nan),
                 term_sum=out["term"].float().sum(), done_sum=n)  # fmt: skip
+    if OVL:
+        core["stash"] = stash
     return core
 
 
@@ -1103,13 +1199,17 @@ def collect_graphed_step():
     if CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
         out = _collect_core()
     elif "graph" not in CG:
+        if OVL:  # initialize OVL_SIDE's cuBLAS workspace before capture (no Warp calls outside ScopedStream)
+            with torch.cuda.stream(OVL_SIDE):
+                _ = pi_act(torch.zeros(1, Hh, mdp.obs_dim, device=dev), torch.zeros(1, GOAL_DIM, device=dev))
         torch.cuda.synchronize()
         t0 = time.time()
         CG["graph"] = torch.cuda.CUDAGraph()
         setitem, env.sim.use_cuda_graph = TorchArray.__setitem__, False
         TorchArray.__setitem__ = lambda self, idx, value: self._tensor.__setitem__(idx, value)
         try:
-            own = None
+            # own capture stream under --overlap_collect so its cuBLAS workspace is disjoint from training graphs
+            own = OVL_SIDE if OVL else None
             with torch.cuda.graph(CG["graph"], stream=own, capture_error_mode="thread_local"):
                 ws = wp.stream_from_torch(torch.cuda.current_stream())
                 with wp.ScopedStream(ws, sync_enter=False, sync_exit=False):
@@ -1122,19 +1222,64 @@ def collect_graphed_step():
             TorchArray.__setitem__, env.sim.use_cuda_graph = setitem, True
         torch.cuda.synchronize()
         print(f"captured one collection step in {time.time() - t0:.1f} s", flush=True)
-        CG["graph"].replay()  # the capture itself does not run the step
+        if OVL:
+            with torch.cuda.stream(OVL_SIDE):
+                CG["graph"].replay()  # the capture itself does not run the step
+            torch.cuda.current_stream().wait_stream(OVL_SIDE)
+        else:
+            CG["graph"].replay()  # the capture itself does not run the step
         out = CG["out"]
     else:
         CG["graph"].replay()
         out = CG["out"]
-    buffer.advance_host()
+    if not OVL:
+        buffer.advance_host()
     obs_hist = CG["obs_hist"]
     return out
 
 
 @torch.no_grad()
+def ovl_ingest(stats: dict):
+    """--overlap_collect: wait for the side-stream collection, then write its transitions, normalizers and counts."""
+    main = torch.cuda.current_stream()
+    main.wait_stream(OVL_SIDE)
+    for st in OVL_PEND:
+        for v in st.values():
+            v.record_stream(main)
+        pi.obs_norm.update(st["o"])
+        pi.goal_norm.update(st["g"])
+        buffer.add_device(st)
+        buffer.advance_host()
+        S0, S1 = unflatten_state(st["s"]), unflatten_state(st["s1"])
+        if REC is not None:
+            first, rec0 = st["ep_step"] == 0, st["recovering"]
+            low_heading = torch.hypot(S0[1][:, 0, 0], S0[1][:, 1, 0]) < 0.1
+            by_regime = (recovery.regime(rec0, st["blend_left"]).unsqueeze(-1) == torch.arange(3, device=dev)).sum(0)
+            SIM_COUNTS.add_(torch.cat((torch.stack((first.sum(), (first & rec0).sum(), (first & rec0 & low_heading).sum())),
+                                       by_regime, torch.stack((st["recovery_switch"].sum(), st["recovery_stop"].sum())))))
+        wm_in, wm_out, wm_inc = (wm_norm_data_c)(S0, S1, st["a"], st["a_prev"], st["xi"])
+        wm.in_norm.update(wm_in)
+        wm.out_norm.update(wm_out)
+        wm.inc_norm.update(wm_inc)
+        stats["r"].append(st["r_mean"])
+        for k_s, k_c in OVL_STATS:
+            stats[k_s].append(st[k_c])
+    OVL_PEND.clear()
+
+
+@torch.no_grad()
 def collect(n_steps: int, stats: dict):
     global obs_hist, sim_steps
+    if OVL:
+        for _ in range(n_steps):
+            core = collect_graphed_step()
+            sim_steps += args.num_envs
+            st = {k: v.clone() for k, v in core["stash"].items()}
+            st["r_mean"] = core["r_mean"].clone()
+            for _k, k_c in OVL_STATS:
+                st[k_c] = core[k_c].clone()
+            OVL_PEND.append(st)
+        return
     for _ in range(n_steps):
         core = collect_graphed_step()
         sim_steps += args.num_envs
@@ -1144,13 +1289,33 @@ def collect(n_steps: int, stats: dict):
         continue
     return
 
+
+@torch.no_grad()
+def collect_sync(n_steps: int, stats: dict):
+    """Synchronous bulk collection (warmup and --phase_refill): with --overlap_collect, ingest step by step so
+    normalizers stay current and memory stays O(1)."""
+    if not OVL:
+        collect(n_steps, stats)
+        return
+    for _ in range(n_steps):
+        torch._foreach_copy_(*OVL_SYNC)
+        if "graph" in CG:
+            OVL_SIDE.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(OVL_SIDE):
+                collect(1, stats)
+        else:
+            collect(1, stats)
+        ovl_ingest(stats)
+
 env.use_static_focus()
 assert not pipe.stateful, "captured collection: no sensing state"
 buffer.use_device_ptr(device_size=True)
 # captured sampling reads the buffer size on the device, so the graphs are captured at once
 full = (lambda: True)
-wm_update_g = Graphed(wm_update, full)
+wm_update_g = Graphed(wm_update, full, own_stream=args.overlap_wm)
 policy_update_g = Graphed(policy_update, lambda: full() and int(pi_avg.n_averaged if pi_avg is not None else 1) > 0)
+critic_update_g = (Graphed(critic_update, lambda: full() and int(pi_avg.n_averaged if pi_avg is not None else 1) > 0, own_stream=True)
+                   if OCRIT else None)
 
 
 if WS:
@@ -1187,7 +1352,7 @@ if WS:
         for _ in range(args.wstream_steps):
             S, f, end = unflatten_state(st["s"]), st["f"], motion.clip_end[motion.clip_id[st["f"]]]
             a = pi_avg.module(WST["o"], motion.goal(f, K)).float()
-            S1 = wm.step(S, a, st["a_prev"], WST["xin"])
+            S1 = wm_imag.step(S, a, st["a_prev"], WST["xin"])
             f1 = torch.minimum(f + 1, end)
             fail = mdp.danger(S1, f1) >= 1
             done = fail | (f1 >= end)
@@ -1217,6 +1382,8 @@ if WS:
         """Switch the stream's mixing; when it starts, fresh episodes and a burn-in so that the worlds spread along their clips."""
         if on and not WS_ACTIVE[0]:
             t0 = time.time()
+            if args.overlap_wm:
+                torch._foreach_copy_(*WM_SYNC)
             f, S, o = ws_draw()
             fl = flatten_state(S)
             WST["s"]["s"].copy_(fl), WST["s"]["a_prev"].zero_(), WST["s"]["f"].copy_(f)
@@ -1258,13 +1425,20 @@ def ramp_eval(it: int) -> bool:
 def phase_apply(it: int, initial: bool = False, ramp: bool = False):
     """--phase: apply the settings in force at iteration it (initial: at the start of this process; ramp: a --share_ramp
     change, without a refill)."""
-    global policy_update_g
+    global policy_update_g, critic_update_g
+    if OCRIT and not initial:
+        torch.cuda.current_stream().wait_stream(CRIT_SIDE)
     new, old = phase_at(it), PH_STATE["cur"]
     PH_STATE["cur"] = new
     args.wm_batches = new["wm_batches"]  # host-side loop over the captured world-model update
     if new["critic_epochs"] != args.critic_epochs:  # the epoch loop is unrolled in the captured update: capture it anew
         args.critic_epochs = new["critic_epochs"]
-        if isinstance(policy_update_g, Graphed):
+        if OCRIT:
+            if isinstance(critic_update_g, Graphed):
+                ready = critic_update_g.ready
+                critic_update_g = None  # frees the old graph's pool before the new capture
+                critic_update_g = Graphed(critic_update, ready, own_stream=True)
+        elif isinstance(policy_update_g, Graphed):
             ready = policy_update_g.ready
             policy_update_g = None  # frees the old graph's pool before the new capture
             policy_update_g = Graphed(policy_update, ready)
@@ -1301,7 +1475,7 @@ def phase_apply(it: int, initial: bool = False, ramp: bool = False):
                 if args.front_share > 0 and old["front_share"] == 0:  # the frontier first, as a restarted process has it
                     front_refresh(it)
                 SPLIT_N0.fill_(args.num_envs - n_act)
-                collect(args.buffer_steps, {k: [] for k in ("r", "ep_len", "ep_ret", "term", "done")})
+                collect_sync(args.buffer_steps, {k: [] for k in ("r", "ep_len", "ep_ret", "term", "done")})
                 print(f"--phase it {it}: buffer refilled with {args.buffer_steps} steps in {time.time() - t_fill:.0f} s", flush=True)
     else:
         changed = torch.zeros(args.num_envs, dtype=torch.bool, device=dev)
@@ -1321,7 +1495,7 @@ if PHASE:
     phase_apply(start_it, initial=True)
 elif WS:
     ws_set(True, start_it)
-collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
+collect_sync(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
 log_path = os.path.join(args.log_dir, "train_log.csv")
 new_log = not os.path.exists(log_path) or os.path.getsize(log_path) == 0
 log_f = open(log_path, "a")
@@ -1368,13 +1542,16 @@ def _to_cpu(o):
 
 
 for it in range(start_it, args.iterations):
+    if OVL and OVL_PEND:  # previous iteration's side-stream collection (before anything here touches env/buffer)
+        ovl_ingest(stats)
     if N_EX:
         IT_T.fill_(it)
     if PHASE and it in PH_ITS and it != start_it:
         phase_apply(it)
     lr = lr_at(it)
     pi_mult = args.pi_lr_mult
-    for o, mult in ((opt_wm, 1.0), (opt_pi, pi_mult), (opt_v, 1.0)):
+    _lr_opts = ((opt_wm, 1.0), (opt_pi, pi_mult)) if OCRIT else ((opt_wm, 1.0), (opt_pi, pi_mult), (opt_v, 1.0))
+    for o, mult in _lr_opts:
         for gparam in o.param_groups:
             if torch.is_tensor(gparam["lr"]):
                 gparam["lr"].fill_(lr * mult)
@@ -1393,9 +1570,25 @@ for it in range(start_it, args.iterations):
             phase_apply(it, ramp=True)
     if args.front_share and (it - start_it) % args.front_every == 0:
         front_refresh(it)
-    collect(n, stats)
-    for b_ in range(args.wm_batches):
-        l, e8 = wm_update_g()
+    if OVL:
+        torch._foreach_copy_(*OVL_SYNC)
+        if "graph" in CG:  # captured: replay on OVL_SIDE, overlapping the updates below
+            OVL_SIDE.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(OVL_SIDE):
+                collect(n, stats)
+        else:  # warmup / capture when warmup_steps < 4
+            collect_sync(n, stats)
+    else:
+        collect(n, stats)
+    if args.overlap_wm:
+        torch._foreach_copy_(*WM_SYNC)  # imagination and deployment stream use the world model of iteration start
+        WM_SIDE.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(WM_SIDE):
+            for b_ in range(args.wm_batches):
+                l, e8 = wm_update_g()
+    else:
+        for b_ in range(args.wm_batches):
+            l, e8 = wm_update_g()
     agg["wm"].append(l), agg["wm8"].append(e8)
     n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
     if WS and WS_ACTIVE[0]:
@@ -1403,7 +1596,29 @@ for it in range(start_it, args.iterations):
     pl, vl, ir, gn, surv = policy_update_g()
     if (pi_avg is not None and int(pi_avg.n_averaged) == n_avg0):
         pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
+    if OCRIT:  # previous critic update done -> snapshot it for the next policy update, then train on this one's data
+        main_s = torch.cuda.current_stream()
+        main_s.wait_stream(CRIT_SIDE)
+        torch._foreach_copy_(*CRIT_SYNC)
+        for _k in CD:
+            CD[_k].copy_(CB[_k])
+        for gparam in opt_v.param_groups:
+            if torch.is_tensor(gparam["lr"]):
+                gparam["lr"].fill_(lr)
+            else:
+                gparam["lr"] = lr
+        CRIT_SIDE.wait_stream(main_s)
+        with torch.cuda.stream(CRIT_SIDE):
+            (vl,) = critic_update_g()
+        vl.record_stream(main_s)
     agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+    if args.overlap_wm:
+        main_s = torch.cuda.current_stream()
+        main_s.wait_stream(WM_SIDE)
+        l.record_stream(main_s)
+        e8.record_stream(main_s)
+    if OCRIT and (it + 1) % args.log_every == 0:
+        torch.cuda.current_stream().wait_stream(CRIT_SIDE)
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (NaN = no episode ended)
@@ -1413,26 +1628,40 @@ for it in range(start_it, args.iterations):
         term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
+        vc_c = VCL_CRIT.tolist()
+        vc = [vc_c[0], vc_c[1], float(VCL_BOOT), vc_c[2]]
         if REC is not None:  # the columns of anchor_cols
-            sc, ic, sv, vr = SIM_COUNTS.tolist(), IM_COUNTS.tolist(), IM_SURVIVAL.tolist(), VCL.tolist()
+            sc, ic, sv = SIM_COUNTS.tolist(), IM_COUNTS.tolist(), IM_SURVIVAL.tolist()
             SIM_COUNTS.zero_(), IM_COUNTS.zero_(), IM_SURVIVAL.zero_()
             IM_TRACKING_TOTAL[0] += ic[0]
             share = lambda x, n: x / n if n else float("nan")  # noqa: E731
             row += ([share(sc[1], sc[0]), share(sc[2], sc[1])] + [share(x, sum(sc[3:6])) for x in sc[3:6]] + sc[6:8]
                     + [share(x, sum(ic)) for x in ic] + [IM_TRACKING_TOTAL[0], share(sv[0], sv[1])]
-                    + [share(x, vr[3]) for x in vr[:3]])
+                    + [share(x, vc[3]) for x in vc[:3]])
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         log_f.flush()
-        vc = VCL.tolist()
-        VCL.zero_()
+        VCL_CRIT.zero_()
+        VCL_BOOT.zero_()
         print(f"   vclamp | V {vc[0] / max(vc[3], 1):.4f} targets {vc[1] / max(vc[3], 1):.4f} boot {vc[2] / max(vc[3], 1):.4f} above V_max", flush=True)
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
+        if args.abort_nonfinite and not (math.isfinite(row[3]) and math.isfinite(row[5])):  # fail fast: a NaN run is lost
+            print(f"NONFINITE_ABORT at it {it + 1}: wm {row[3]} pi {row[5]}", flush=True)
+            if OVL:
+                torch.cuda.current_stream().wait_stream(OVL_SIDE)
+            if CKPT_POOL is not None:
+                ckpt_wait(drain=True)
+                CKPT_POOL.shutdown()
+            sys.exit(3)
     wall = time.time() - t_start
     final_ck = it + 1 == args.iterations
+    if OCRIT and (final_ck or (it + 1) % args.ckpt_every == 0):
+        torch.cuda.current_stream().wait_stream(CRIT_SIDE)  # critic may be saved below
+    if OVL and final_ck and OVL_PEND:
+        ovl_ingest(stats)
     if (not final_ck and (it + 1) % args.ckpt_every == 0):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
