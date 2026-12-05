@@ -199,8 +199,9 @@ class TestOn(unittest.TestCase):
 
 class TestBuilders(unittest.TestCase):
     # each file of src/blinkmimic2 and tools that builds an MDP, with the run arguments it passes to mdp_kwargs
-    BUILDERS = {"src/blinkmimic2/train.py": "vars(args)", "tools/evaluate.py": "_run_args",
-                "tools/mujoco_rollouts.py": "a_", "tools/record_clips.py": "_run_args", "tools/rollouts.py": "a_"}  # fmt: skip
+    BUILDERS = {"src/blinkmimic2/train.py": "vars(args)", "tools/eval_metrics.py": "a0", "tools/evaluate.py": "_run_args",
+                "tools/mujoco_rollouts.py": "a_", "tools/play_onnx.py": "run_args", "tools/record_clips.py": "_run_args",
+                "tools/rollouts.py": "a_"}  # fmt: skip
 
     def test_every_mdp_builder_reads_the_run_s_key(self):
         root = os.path.dirname(HERE)
