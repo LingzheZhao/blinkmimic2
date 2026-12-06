@@ -230,6 +230,7 @@ from blinkmimic2.mdp import flatten_state, mdp_kwargs
 from blinkmimic2.robot import get_robot
 from blinkmimic2.sensing import ObsPipeline
 from blinkmimic2 import recovery
+from blinkmimic2 import model_based
 from blinkmimic2 import resume as resume_util
 
 try:
@@ -384,22 +385,14 @@ if args.resume:
 
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
-ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
-                       torch.full((J,), 3e-3), torch.full((J,), 5e-2))).to(dev)  # fmt: skip
+ERR_FLOOR = model_based.err_floor(J, dev)
 
 
 def _wm_rollout(s, a, a_prev, xi):
-    S = unflatten_state(s[:, 0])
-    preds, logits = [], []
-    for j in range(args.wm_window):
-        S, c = wm.step_c(S, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]))
-        preds.append(S)
-        logits.append(c)
-    S_hat = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))  # (B, k, ...)
-    return S_hat, torch.stack(logits, 1) if wm.contact_modes else None
+    return model_based.wm_rollout(wm, normalize_xi, s, a, a_prev, xi)
 
 
-FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")] if robot.name in ("g1", "mjlab_g1") else []
+FEET = model_based.feet(robot)
 FOOT_CONTACT_Z = 0.045  # ankle-roll link origin below this height: the foot is on the ground (flat foot ~0.035 m)
 mdp.feet = FEET
 assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
@@ -415,27 +408,14 @@ def _contact_bce(logits, S1):
 
 
 def _wm_err(S_hat, logits, s1, mask, weight=None):
-    std = torch.maximum(wm.inc_norm.std(), ERR_FLOOR)
-    S1 = unflatten_state(s1)
-    e = (wm.state_error(S_hat, S1) / std) ** 2  # (B, k, D)
-    e = e.mean(-1)
-    loss = e
-    if logits is not None:
-        loss = loss + 0.0 * _contact_bce(logits, S1)
-    if weight is not None:
-        loss = loss * weight.unsqueeze(-1)
-    return (loss * mask).sum() / s1.shape[0], e[:, -1]
+    return model_based.wm_err(wm, ERR_FLOOR, S_hat, logits, s1, mask, weight, _contact_bce)
 
 
 CLIP_STATS = []
 
 
 def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
-    a = pi(o_hist, g)
-    S1 = wm_imag.step(S, a, a_prev, xi_n)
-    f1 = f + 1
-    o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
-    o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
+    S1, a, o_hist, f1 = model_based.imag_step(lambda o, rows, S_: pi(o, g), wm_imag, mdp, S, o_hist, a_prev, f, xi, xi_n)
     return S1, a, o_hist, f1, motion.goal(f1, K)
 
 
@@ -474,12 +454,7 @@ def _reward_term_recovery(S, f, a, a_prev, row, scale, recovering, offset, stop)
 
 def _gae_targets(V, rews, dones):
     """GAE(lambda) returns over the imagined transitions; V is (H+1, B), bootstrapped from V[-1]."""
-    R = V[-1]
-    targets = []
-    for t in range(HZ - 1, -1, -1):
-        R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - args.lam) * V[t + 1] + args.lam * R)
-        targets.append(R)
-    return torch.stack(targets[::-1])
+    return model_based.gae_targets(V, rews, dones, args.gamma, args.lam)
 
 
 def _critic_loss(X, Y):
@@ -535,13 +510,7 @@ critic_loss_c = torch.compile(_critic_loss)
 
 
 def lr_at(it: int) -> float:
-    if it >= args.lr_decay_iters:
-        return args.lr * args.lr_end
-    t0 = 0
-    if it < t0:
-        return args.lr
-    span = 0.97 if args.lr_end == 0.03 else 1.0 - args.lr_end  # literal kept: default bitwise unchanged
-    return args.lr * (args.lr_end + span * 0.5 * (1 + math.cos(math.pi * (it - t0) / (args.lr_decay_iters - t0))))
+    return model_based.lr_at(it, args.lr, args.lr_decay_iters, args.lr_end)
 
 
 def set_requires_grad(m: nn.Module, flag: bool):
@@ -553,38 +522,15 @@ def set_requires_grad(m: nn.Module, flag: bool):
 mirror = Mirror(robot, layout.slices, dev)
 
 
-def _mirror_windows(w: dict, n: int) -> dict:
-    """Replace the first n windows by their mirror images (states, actions, sim context)."""
-    out = dict(w)
-    ms = lambda x: flatten_state(mirror.state(unflatten_state(x)))  # noqa: E731
-    for k, fn in (("s", ms), ("s1", ms), ("a", mirror.joints), ("a_prev", mirror.joints), ("xi", mirror.xi)):
-        out[k] = torch.cat((fn(w[k][:n]), w[k][n:]))
-    return out
-
-
 def wm_update():
-    w = buffer.sample_windows(args.wm_batch, args.wm_window)
-    wt = None
-    if mirror is not None:
-        w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
-    S_hat, logits = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
-    loss, e_last = wm_err(S_hat, logits, w["s1"], w["mask"], wt)
-    opt_wm.zero_grad(set_to_none=True)
-    loss.backward()
-    nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
-    opt_wm.step()
-    m = w["mask"][:, -1]
-    return loss.detach() / args.wm_window, (e_last.detach() * m).sum() / m.sum().clamp(min=1)
+    return model_based.wm_update(wm, opt_wm, buffer, mirror, args.wm_batch, args.wm_window, args.wm_mirror, wm_rollout,
+                                 wm_err)
 
 
 def sample_valid_starts(B: int, mix: bool = True, max_draws: int = 1000):
     """B starts with HZ frames left in their clip; rejection sampling of 2B candidates at a time, at most ``max_draws``
     rounds (an error, not a hang, if the proposal has (almost) no valid start; normally one round suffices)."""
-    s, h = buffer.sample_starts(2 * B, Hh, 0.0, 0.5)
-    f = s["f"]
-    ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
-    idx = torch.sort((~ok).to(torch.uint8), stable=True).indices[:B]
-    s, h = {k: v[idx] for k, v in s.items()}, {k: v[idx] for k, v in h.items()}
+    s, h = model_based.sample_valid_starts(buffer, B, Hh, HZ, motion)
     return dstart_mix(s, h) if mix else (s, h)
 
 
@@ -672,29 +618,8 @@ class Graphed:
 
 def critic_fit(X, rews, dones):
     """GAE(lambda) targets over imagined transitions and critic regression epochs."""
-    v_loss = torch.zeros((), device=dev)
-    critic.norm.update(X)
-    with torch.no_grad():
-        Vx = critic(X)
-        VCL_CRIT[0].add_((Vx > VMAX).float().mean())
-        Vx = Vx.clamp(max=VMAX)
-        targets = (gae_targets_c)(Vx, rews, dones)  # (H, B)
-        VCL_CRIT[1].add_((targets > VMAX).float().mean())
-        VCL_CRIT[2].add_(1.0)
-        targets = targets.clamp(max=VMAX)
-    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
-    n = Xf.shape[0]
-    mb = n // args.critic_minibatches
-    for _ in range(args.critic_epochs):
-        perm = torch.randperm(n, device=dev)
-        for i in range(args.critic_minibatches):
-            idx = perm[i * mb : (i + 1) * mb]
-            v_loss = (critic_loss_c)(Xf[idx], Yf[idx])
-            opt_v.zero_grad(set_to_none=True)
-            v_loss.backward()
-            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-            opt_v.step()
-    return v_loss
+    return model_based.critic_fit(critic, opt_v, X, rews, dones, VMAX, args.critic_epochs, args.critic_minibatches,
+                                  gae_targets_c, critic_loss_c, VCL_CRIT)
 
 
 def critic_update():

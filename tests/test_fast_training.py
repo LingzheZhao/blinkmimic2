@@ -27,6 +27,7 @@ from blinkmimic2.networks import Policy, WorldModel, policy_kwargs  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRAIN_PY = os.path.join(REPO, "src", "blinkmimic2", "train.py")
+MODEL_BASED_PY = os.path.join(REPO, "src", "blinkmimic2", "model_based.py")
 
 FAST_FLAGS = ["--batch_goal_enc", "--static_compile", "--overlap_wm", "--overlap_critic", "--overlap_collect"]
 
@@ -244,10 +245,23 @@ class TestOverlapBufferAndInvariants(unittest.TestCase):
             return {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
 
         # Imagination and deployment stream must read wm_imag (never wm) so WM_SIDE cannot race with them
-        for fn in ("_imag_step", "_imag_step_z", "_imag_step_sensed", "ws_advance"):
+        for fn in ("_imag_step_z", "_imag_step_sensed", "ws_advance"):
             calls = attr_calls(funcs[fn])
             self.assertIn(("wm_imag", "step"), calls, fn)
             self.assertNotIn(("wm", "step"), calls, fn)
+        # _imag_step never names wm; it passes wm_imag in the position of model_based.imag_step's argument ``wm``,
+        # which that function steps
+        self.assertNotIn("wm", names_used(funcs["_imag_step"]))
+        steps = [sub for sub in ast.walk(funcs["_imag_step"]) if isinstance(sub, ast.Call)
+                 and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name)
+                 and (sub.func.value.id, sub.func.attr) == ("model_based", "imag_step")]  # fmt: skip
+        self.assertEqual(len(steps), 1)
+        with open(MODEL_BASED_PY) as f:
+            mb = {node.name: node for node in ast.walk(ast.parse(f.read())) if isinstance(node, ast.FunctionDef)}
+        params = [arg.arg for arg in mb["imag_step"].args.args]
+        self.assertEqual(steps[0].args[params.index("wm")].id, "wm_imag")
+        self.assertEqual(steps[0].args[params.index("mdp")].id, "mdp")
+        self.assertIn(("wm", "step"), attr_calls(mb["imag_step"]))
 
         # policy_update must bootstrap with critic_imag and write only VCL_BOOT; critic_fit writes only VCL_CRIT
         pu = funcs["policy_update"]
